@@ -1,106 +1,40 @@
 // static/calibration.js
 
-import { sendDeviceCommand } from './socket.js';
-import { loadFunscript } from './funscript_handler.js';
-import { clamp, getCurrentFunscriptUrl, addPressListener } from './utils.js';
+import { addPressListener } from './utils.js';
 import { showTemporaryOverlayMessage } from './utils_ui.js';
+import {
+    getActiveProfileName,
+    setActiveProfileName,
+    fetchServerMaxLimit,
+    fetchBpmMapping,
+    fetchCalibrationProfiles,
+    saveCalibrationProfile,
+    syncActiveProfile,
+    waitForCalibrationSync
+} from './calibration_api.js';
+import {
+    PRESETS,
+    roundBpm,
+    createCalibrationEngine
+} from './calibration_engine.js';
+import { createSpinnerController } from './calibration_spinner.js';
+import {
+    formatMappingSummary,
+    renderMappingGraph
+} from './calibration_graph.js';
 
-// ── Constants ──────────────────────────────────────────────────────────
-const PRESETS = [10, 20, 30, 40, 50];
-const FLASH_DURATION_MS = 220;
+export { getActiveProfileName, setActiveProfileName, waitForCalibrationSync };
 
-const SEND_INTERVAL_MS = 100;
-const KEEPALIVE_MS = 1500;
-const ACTIVE_PROFILE_KEY = 'activeCalibrationProfile';
-
-// ── State ──────────────────────────────────────────────────────────────
-const calibratedBpms = {};
-let bpmMapping = [];
-let bpmLut = {};
-let calibrationProfiles = {};
+// ── Core Controllers & State ───────────────────────────────────────────
+const engine = createCalibrationEngine();
+const els = {};
 let listenersBound = false;
 
-const state = {
-    selectedPreset: null,
-    running: false,
-    sendInterval: null,
-    spinnerAnimId: null,
-    spinnerAngle: 0,
-    spinnerAccum: 0,
-    lastTs: null,
-    lastSpinCount: 0,
-    lastSendTime: 0,
-
-    audioCtx: null,
-    tapTimes: [],
-    measuredBpmVal: null
-};
-
-const els = {};
-
-// ── Utilities (Requirement 2: Whole BPM values) ────────────────────────
-const roundBpm = (v) => Math.round(Number(v) || 0);
-
-async function loadBpmMapping() {
-    try {
-        const resp = await fetch('/api/calibration-mapping');
-        if (!resp.ok) return;
-        const data = await resp.json();
-        if (data && Array.isArray(data.points)) {
-            bpmMapping = data.points.map((pt) => [
-                roundBpm(pt.bpm),
-                Number(pt.intensity)
-            ]);
-        }
-        if (data && data.lut) {
-            bpmLut = data.lut;
-        }
-    } catch (err) {
-        console.error('Failed to load BPM mapping', err);
-    }
-}
-
-function intensityToBpm(intensity) {
-    const val = Math.round(clamp(intensity, 0, 100));
-    return roundBpm(bpmLut[String(val)] ?? 0.0);
-}
-
-// ── Active Profile State Management (Requirement 5) ───────────────────
-export function getActiveProfileName() {
-    return localStorage.getItem(ACTIVE_PROFILE_KEY) || '';
-}
-
-export function setActiveProfileName(name) {
-    if (name) {
-        localStorage.setItem(ACTIVE_PROFILE_KEY, name);
-    } else {
-        localStorage.removeItem(ACTIVE_PROFILE_KEY);
-    }
-    updateSettingsActiveProfileDisplay();
-}
-
-export function updateSettingsActiveProfileDisplay() {
-    const el = document.getElementById('settings-active-profile');
-    if (!el) return;
-    const active = getActiveProfileName();
-    el.textContent = active ? active : '(none)';
-}
-
-export async function initActiveProfile() {
-    updateSettingsActiveProfileDisplay();
-    try {
-        const resp = await fetch('/api/calibration-profiles');
-        if (!resp.ok) return;
-        calibrationProfiles = (await resp.json()) || {};
-        const active = getActiveProfileName();
-        if (active && calibrationProfiles[active]) {
-            syncActiveProfile(calibrationProfiles[active]);
-        }
-        updateSettingsActiveProfileDisplay();
-    } catch (err) {
-        console.error('Failed to initialize active calibration profile:', err);
-    }
-}
+const spinner = createSpinnerController({
+    getSpinnerEl: () => els.spinner,
+    getRotorEl: () => els.spinnerRotor,
+    getTargetBpm: () => engine.getTargetBpm()
+});
 
 // ── DOM Initialization ─────────────────────────────────────────────────
 const ELEMENT_IDS = {
@@ -114,12 +48,14 @@ const ELEMENT_IDS = {
     savePointBtn: 'save-point-btn',
 
     selectedPreset: 'selected-preset',
-
     sentIntensity: 'sent-intensity',
     theoreticalBpm: 'theoretical-bpm',
     mappingList: 'mapping-list',
+    mappingCanvas: 'mapping-canvas',
+
     profileSelect: 'profile-select',
     profileName: 'profile-name',
+    saveProfileBtn: 'save-profile-btn',
     resetBtn: 'reset-button',
     measuredBpm: 'measured-bpm',
 
@@ -139,43 +75,110 @@ function initElements() {
     }
 }
 
+// ── Active Profile Display & Startup Sync ──────────────────────────────
+export function updateSettingsActiveProfileDisplay() {
+    const el = document.getElementById('settings-active-profile');
+    if (!el) return;
+    const active = getActiveProfileName();
+    el.textContent = active ? active : '(none)';
+}
+
+export async function initActiveProfile() {
+    updateSettingsActiveProfileDisplay();
+    const profiles = await fetchCalibrationProfiles();
+    if (!profiles) return;
+
+    engine.setProfiles(profiles);
+    const active = getActiveProfileName();
+    if (active && profiles[active]) {
+        await syncActiveProfile(profiles[active]);
+    }
+    updateSettingsActiveProfileDisplay();
+}
+
 // ── UI Updates ─────────────────────────────────────────────────────────
+function updateSaveButtonState() {
+    if (!els.saveProfileBtn) return;
+    const isDirty = engine.getState().isDirty;
+    els.saveProfileBtn.textContent = isDirty ? '💾 Save*' : '💾 Save';
+    els.saveProfileBtn.title = isDirty
+        ? 'Save unsaved calibration changes'
+        : 'Save Profile';
+}
+
+function updateLimitWarning() {
+    if (!els.presetsContainer) return;
+
+    let warningEl = document.getElementById('calibration-limit-warning');
+    if (!warningEl) {
+        warningEl = document.createElement('div');
+        warningEl.id = 'calibration-limit-warning';
+        warningEl.className = 'small';
+        warningEl.style.marginTop = '6px';
+        warningEl.style.marginBottom = '6px';
+        warningEl.style.padding = '6px 8px';
+        warningEl.style.borderRadius = '6px';
+        warningEl.style.backgroundColor = 'rgba(255, 167, 38, 0.14)';
+        warningEl.style.border = '1px solid rgba(255, 167, 38, 0.5)';
+        warningEl.style.color = '#ffd54f';
+        warningEl.style.textAlign = 'center';
+        els.presetsContainer.insertAdjacentElement('afterend', warningEl);
+    }
+
+    const limit = engine.getEffectiveMaxLimit();
+    const maxPreset = Math.max(...PRESETS);
+
+    if (limit < maxPreset) {
+        warningEl.style.display = 'block';
+        warningEl.textContent =
+            limit < Math.min(...PRESETS)
+                ? `Max Intensity Limit is ${limit}%. All calibration presets are disabled. Raise the limit in Settings to calibrate.`
+                : `Max Intensity Limit is ${limit}%. Presets above ${limit}% are disabled to prevent unsafe or inaccurate calibration. Raise the limit in Settings to calibrate higher.`;
+    } else {
+        warningEl.style.display = 'none';
+    }
+}
 
 function updateInfoDisplays() {
-    if (!state.selectedPreset) {
+    const { selectedPreset } = engine.getState();
+
+    if (!selectedPreset) {
         if (els.selectedPreset) els.selectedPreset.textContent = '—';
         if (els.sentIntensity) els.sentIntensity.textContent = '—';
         if (els.theoreticalBpm) els.theoreticalBpm.textContent = '—';
         return;
     }
 
-    if (els.selectedPreset)
-        els.selectedPreset.textContent = `${state.selectedPreset}`;
+    if (els.selectedPreset) {
+        els.selectedPreset.textContent = `${selectedPreset}`;
+    }
     if (els.theoreticalBpm) {
         els.theoreticalBpm.textContent = String(
-            roundBpm(intensityToBpm(state.selectedPreset))
+            roundBpm(engine.intensityToBpm(selectedPreset))
         );
     }
-
-    const val = state.running ? state.selectedPreset / 100.0 : 0;
-    if (els.sentIntensity) els.sentIntensity.textContent = val.toFixed(2);
+    if (els.sentIntensity) {
+        els.sentIntensity.textContent = engine.getSentIntensityDisplay();
+    }
 }
 
 function renderMappingList() {
     if (!els.mappingList) return;
-    const presetText = PRESETS.map((p) =>
-        calibratedBpms[p] === undefined || calibratedBpms[p] === null
-            ? `${p}%: (not calibrated)`
-            : `${p}%: ${roundBpm(calibratedBpms[p])} BPM`
-    ).join(' | ');
-
-    els.mappingList.innerHTML = presetText;
+    els.mappingList.innerHTML = formatMappingSummary(
+        engine.getState().calibratedBpms,
+        PRESETS
+    );
 }
 
 export function refreshDisplays() {
+    const { bpmMapping } = engine.getState();
+    updateLimitWarning();
     updateInfoDisplays();
     renderMappingList();
-    renderMappingGraph();
+    renderMappingGraph(els.mappingCanvas, {
+        bpmMapping,
+        calibratedPoints: engine.getCalibratedPoints()
+    });
 }
 
 function enableManualBpmButtons(enabled) {
@@ -185,32 +188,8 @@ function enableManualBpmButtons(enabled) {
     if (els.bpmInc5Btn) els.bpmInc5Btn.disabled = !enabled;
 }
 
-// ── Manual BPM Adjustment (Requirement 3) ──────────────────────────────
-function adjustManualBpm(delta) {
-    if (!state.selectedPreset) return;
-
-    let current = state.measuredBpmVal;
-    if (current === null || isNaN(current)) {
-        if (
-            calibratedBpms[state.selectedPreset] &&
-            calibratedBpms[state.selectedPreset] > 0
-        ) {
-            current = roundBpm(calibratedBpms[state.selectedPreset]);
-        } else {
-            current = roundBpm(intensityToBpm(state.selectedPreset));
-        }
-    }
-
-    const next = Math.max(1, Math.min(300, current + delta));
-    state.measuredBpmVal = next;
-    if (els.measuredBpm) els.measuredBpm.textContent = String(next);
-    if (els.savePointBtn) els.savePointBtn.disabled = false;
-}
-
-// ── Beat Tracking & Visualizer (Requirement 4) ─────────────────────────
-function clearTaps() {
-    state.tapTimes = [];
-    state.measuredBpmVal = null;
+function clearTapsUi() {
+    engine.clearTaps();
     if (els.measuredBpm) els.measuredBpm.textContent = '—';
     if (els.savePointBtn) els.savePointBtn.disabled = true;
     updateBeatVisualizer();
@@ -219,22 +198,21 @@ function clearTaps() {
 function updateBeatVisualizer(avgIntervalMs = null) {
     if (!els.beatCount || !els.beatDots) return;
 
-    const count = state.tapTimes.length;
+    const count = engine.getState().tapTimes.length;
     if (count === 0) {
         els.beatCount.textContent = '0 beats';
         if (els.beatAvgInterval) els.beatAvgInterval.textContent = '';
         els.beatDots.innerHTML =
-            '<span class="beat-placeholder">Tap pad, spinner or spacebar to measure BPM</span>';
+            '<span class="beat-placeholder">Tap spinner or spacebar to measure BPM</span>';
         return;
     }
 
     els.beatCount.textContent = `${count} beat${count > 1 ? 's' : ''}`;
     if (els.beatAvgInterval) {
-        if (count >= 2 && avgIntervalMs) {
-            els.beatAvgInterval.textContent = `(avg ${Math.round(avgIntervalMs)}ms / beat)`;
-        } else {
-            els.beatAvgInterval.textContent = '(need 1 more tap)';
-        }
+        els.beatAvgInterval.textContent =
+            count >= 2 && avgIntervalMs
+                ? `(avg ${Math.round(avgIntervalMs)}ms / beat)`
+                : '(need 1 more tap)';
     }
 
     els.beatDots.innerHTML = '';
@@ -251,45 +229,76 @@ function updateBeatVisualizer(avgIntervalMs = null) {
     for (let i = startIndex; i < count; i++) {
         const dot = document.createElement('span');
         dot.className = 'beat-dot';
-        if (i === count - 1) {
-            dot.classList.add('active');
-        } else {
-            dot.classList.add('recorded');
-        }
+        dot.classList.add(i === count - 1 ? 'active' : 'recorded');
         els.beatDots.appendChild(dot);
     }
 }
 
-// ── Preset Logic ───────────────────────────────────────────────────────
-function selectPreset(preset, btn) {
-    clearTaps();
+function handleLimitUpdate() {
+    const { selectedPreset, running } = engine.getState();
 
-    state.selectedPreset = preset;
+    if (selectedPreset && !engine.isPresetAllowed(selectedPreset)) {
+        stopCalibration();
+        engine.setSelectedPreset(null);
+        clearTapsUi();
+        enableManualBpmButtons(false);
+    } else if (!running && els.startBtn) {
+        els.startBtn.disabled =
+            !selectedPreset || !engine.isPresetAllowed(selectedPreset);
+    }
+
+    buildPresetButtons();
+    refreshDisplays();
+}
+
+// ── Preset & Tap Actions ───────────────────────────────────────────────
+function selectPreset(preset, btn) {
+    if (!engine.isPresetAllowed(preset)) {
+        showTemporaryOverlayMessage(
+            `Preset ${preset}% exceeds Max Intensity Limit (${engine.getEffectiveMaxLimit()}%). Raise the limit in Settings first.`,
+            2500
+        );
+        return;
+    }
+
+    clearTapsUi();
+    engine.setSelectedPreset(preset);
 
     if (els.presetsContainer) {
-        for (const b of els.presetsContainer.children)
+        for (const b of els.presetsContainer.children) {
             b.classList.remove('active');
+        }
     }
     btn.classList.add('active');
 
     if (els.selectedPreset) els.selectedPreset.textContent = `${preset}`;
     if (els.theoreticalBpm) {
         els.theoreticalBpm.textContent = String(
-            roundBpm(intensityToBpm(preset))
+            roundBpm(engine.intensityToBpm(preset))
         );
     }
 
     enableManualBpmButtons(true);
+    if (!engine.getState().running && els.startBtn) {
+        els.startBtn.disabled = false;
+    }
     refreshDisplays();
 
-    if (state.running) {
-        sendDeviceCommand(preset / 100.0, 0);
-        state.lastSendTime = Date.now();
+    if (engine.getState().running) {
+        engine.sendPresetIntensity(preset);
     }
 }
 
+function handleAdjustManualBpm(delta) {
+    const next = engine.adjustManualBpm(delta);
+    if (next === null) return;
+    if (els.measuredBpm) els.measuredBpm.textContent = String(next);
+    if (els.savePointBtn) els.savePointBtn.disabled = false;
+}
+
 export function handleSpinnerTap() {
-    resetSpinner(true);
+    const { running } = engine.getState();
+    spinner.reset(true, running);
 
     if (typeof navigator !== 'undefined' && navigator.vibrate) {
         try {
@@ -297,315 +306,94 @@ export function handleSpinnerTap() {
         } catch (_) {}
     }
 
-    const now = performance.now();
+    const tapResult = engine.recordTap(performance.now());
+    if (tapResult.ignored) return;
 
-    // Prevent immediate duplicate taps (< 80ms)
-    if (
-        state.tapTimes.length > 0 &&
-        now - state.tapTimes[state.tapTimes.length - 1] < 80
-    ) {
-        return;
-    }
-
-    state.tapTimes.push(now);
-
-    if (state.tapTimes.length < 2) {
+    if (tapResult.measuredBpm === null) {
         if (els.measuredBpm) els.measuredBpm.textContent = '—';
         if (els.savePointBtn) els.savePointBtn.disabled = true;
-        state.measuredBpmVal = null;
         updateBeatVisualizer();
         return;
     }
 
-    const totalDuration =
-        state.tapTimes[state.tapTimes.length - 1] - state.tapTimes[0];
-    const intervalsCount = state.tapTimes.length - 1;
-    const avgIntervalMs = totalDuration / intervalsCount;
-    const tappedBpm = roundBpm(60000 / avgIntervalMs);
+    if (els.measuredBpm) {
+        els.measuredBpm.textContent = String(tapResult.measuredBpm);
+    }
 
-    state.measuredBpmVal = tappedBpm;
-    if (els.measuredBpm) els.measuredBpm.textContent = String(tappedBpm);
-
-    if (state.selectedPreset) {
+    const { selectedPreset } = engine.getState();
+    if (selectedPreset && engine.isPresetAllowed(selectedPreset)) {
         if (els.savePointBtn) els.savePointBtn.disabled = false;
         enableManualBpmButtons(true);
     }
 
-    updateBeatVisualizer(avgIntervalMs);
+    updateBeatVisualizer(tapResult.avgIntervalMs);
 }
 
-function savePoint() {
-    if (!state.selectedPreset || !state.measuredBpmVal) return;
+async function savePoint() {
+    const { selectedPreset, measuredBpmVal, savingPoint } = engine.getState();
+    if (!selectedPreset || !measuredBpmVal || savingPoint) return;
 
-    const savedPreset = state.selectedPreset;
-    const savedBpm = roundBpm(state.measuredBpmVal);
-    calibratedBpms[savedPreset] = savedBpm;
-    clearTaps();
+    engine.setSavingPoint(true);
+    const savedPreset = selectedPreset;
+    const savedBpm = roundBpm(measuredBpmVal);
 
-    buildPresetButtons();
-    refreshDisplays();
-    showTemporaryOverlayMessage(`Saved ${savedPreset}%: ${savedBpm} BPM`, 1500);
-}
-
-// ── Audio ──────────────────────────────────────────────────────────────
-function ensureAudioContext() {
-    if (state.audioCtx) return;
     try {
-        state.audioCtx = new (
-            window.AudioContext || window.webkitAudioContext
-        )();
-    } catch (e) {
-        console.warn('Web Audio API not available', e);
-    }
-}
+        const limit = await fetchServerMaxLimit();
+        if (limit !== null) engine.setServerMaxLimit(limit);
 
-function playClick() {
-    if (!state.audioCtx) return;
-    const now = state.audioCtx.currentTime;
-    const osc = state.audioCtx.createOscillator();
-    const gain = state.audioCtx.createGain();
-    osc.type = 'square';
-    osc.frequency.setValueAtTime(1200, now);
-    gain.gain.setValueAtTime(0.0001, now);
-    gain.gain.exponentialRampToValueAtTime(0.25, now + 0.002);
-    gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.06);
-    osc.connect(gain);
-    gain.connect(state.audioCtx.destination);
-    osc.start(now);
-    osc.stop(now + 0.07);
-}
-
-function handleFullRotations(count) {
-    if (!els.spinner || !els.spinnerRotor) return;
-    if (state.audioCtx?.state === 'suspended') state.audioCtx.resume();
-
-    for (let i = 0; i < count; i++) {
-        setTimeout(() => {
-            playClick();
-            if (els.spinner) {
-                els.spinner.classList.remove('spinner-flash');
-                void els.spinner.offsetWidth;
-                els.spinner.classList.add('spinner-flash');
-            }
-        }, i * FLASH_DURATION_MS);
-    }
-}
-
-// ── Spinner Animation ──────────────────────────────────────────────────
-function spinnerFrame(ts) {
-    if (!state.lastTs) state.lastTs = ts;
-    const dt = (ts - state.lastTs) / 1000.0;
-    state.lastTs = ts;
-
-    const targetBpm =
-        state.measuredBpmVal && state.measuredBpmVal > 0
-            ? state.measuredBpmVal
-            : calibratedBpms[state.selectedPreset] &&
-                calibratedBpms[state.selectedPreset] > 0
-              ? calibratedBpms[state.selectedPreset]
-              : state.selectedPreset
-                ? intensityToBpm(state.selectedPreset)
-                : 0;
-
-    const degDelta = dt * (targetBpm / 60.0) * 360;
-    state.spinnerAccum += degDelta;
-    state.spinnerAngle = state.spinnerAccum % 360;
-
-    if (els.spinnerRotor) {
-        els.spinnerRotor.style.transform = `rotate(${state.spinnerAngle}deg)`;
-    }
-
-    const spinCount = Math.floor(state.spinnerAccum / 360);
-    if (spinCount > state.lastSpinCount) {
-        handleFullRotations(spinCount - state.lastSpinCount);
-        state.lastSpinCount = spinCount;
-    }
-
-    state.spinnerAnimId = requestAnimationFrame(spinnerFrame);
-}
-
-function startSpinner() {
-    if (!state.selectedPreset) return;
-    if (state.spinnerAnimId) cancelAnimationFrame(state.spinnerAnimId);
-    state.lastTs = null;
-    state.spinnerAccum = state.spinnerAngle;
-    state.lastSpinCount = Math.floor(state.spinnerAccum / 360);
-    state.spinnerAnimId = requestAnimationFrame(spinnerFrame);
-}
-
-function resetSpinner(flash = true) {
-    state.spinnerAccum = 0;
-    state.spinnerAngle = 0;
-    state.lastSpinCount = 0;
-    if (els.spinnerRotor) els.spinnerRotor.style.transform = 'rotate(0deg)';
-    state.lastTs = performance.now();
-    if (state.running && flash) handleFullRotations(1);
-}
-
-// ── Calibration Start/Stop ─────────────────────────────────────────────
-export function startCalibration() {
-    if (!state.selectedPreset || state.running) return;
-
-    ensureAudioContext();
-    if (state.audioCtx?.state === 'suspended') state.audioCtx.resume();
-
-    state.running = true;
-    state.lastSendTime = Date.now();
-
-    const intensity = state.selectedPreset / 100.0;
-    sendDeviceCommand(intensity, 0);
-
-    updateInfoDisplays();
-
-    if (state.sendInterval) clearInterval(state.sendInterval);
-    state.sendInterval = setInterval(sendLoop, SEND_INTERVAL_MS);
-
-    startSpinner();
-    if (els.startBtn) els.startBtn.disabled = true;
-    if (els.stopBtn) els.stopBtn.disabled = false;
-}
-
-function sendLoop() {
-    if (!state.running || !state.selectedPreset) return;
-
-    const intensity = state.selectedPreset / 100.0;
-    const stale = Date.now() - state.lastSendTime >= KEEPALIVE_MS;
-
-    if (stale) {
-        sendDeviceCommand(intensity, 0);
-        state.lastSendTime = Date.now();
-        updateInfoDisplays();
-    }
-}
-
-export function stopCalibration() {
-    if (!state.running) return;
-    state.running = false;
-
-    if (state.sendInterval) clearInterval(state.sendInterval);
-    state.sendInterval = null;
-
-    if (state.spinnerAnimId) cancelAnimationFrame(state.spinnerAnimId);
-    state.spinnerAnimId = null;
-    state.lastTs = null;
-
-    sendDeviceCommand(0, 0);
-    state.lastSendTime = 0;
-
-    if (els.startBtn) els.startBtn.disabled = false;
-    if (els.stopBtn) els.stopBtn.disabled = true;
-}
-
-// ── Profiles ───────────────────────────────────────────────────────────
-async function loadProfilesFromServer() {
-    try {
-        const resp = await fetch('/api/calibration-profiles');
-        if (!resp.ok) return;
-        const data = await resp.json();
-        calibrationProfiles = data || {};
-
-        if (!els.profileSelect) return;
-        els.profileSelect.innerHTML = '';
-
-        const noneOpt = document.createElement('option');
-        noneOpt.value = '';
-        noneOpt.textContent = '(none)';
-        els.profileSelect.appendChild(noneOpt);
-
-        for (const name of Object.keys(data)) {
-            const opt = document.createElement('option');
-            opt.value = name;
-            opt.textContent = name;
-            els.profileSelect.appendChild(opt);
+        if (!engine.isPresetAllowed(savedPreset)) {
+            stopCalibration();
+            handleLimitUpdate();
+            showTemporaryOverlayMessage(
+                `Cannot save ${savedPreset}%: Max Intensity Limit was lowered to ${engine.getEffectiveMaxLimit()}%.`,
+                3000
+            );
+            return;
         }
-    } catch (err) {
-        console.error('Failed to load profiles', err);
-    }
-}
 
-export async function saveProfileToServer(name) {
-    if (!name) return;
-    const payload = {
-        name,
-        bpms: Object.fromEntries(
-            PRESETS.filter(
-                (p) =>
-                    calibratedBpms[p] !== undefined &&
-                    calibratedBpms[p] !== null
-            ).map((p) => [String(p), roundBpm(calibratedBpms[p])])
-        )
-    };
-
-    try {
-        const resp = await fetch('/api/calibration-profiles', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(payload)
-        });
-        if (!resp.ok) return;
-        calibrationProfiles[name] = payload.bpms;
-        await loadProfilesFromServer();
-        if (els.profileSelect) els.profileSelect.value = name;
-        applyProfile(name);
-    } catch (err) {
-        console.error('Failed to save profile', err);
-    }
-}
-
-export function applyProfile(name) {
-    const profile = calibrationProfiles[name];
-    if (!profile) {
-        resetBpms();
-        setActiveProfileName('');
-        syncActiveProfile({});
-        return;
-    }
-
-    setActiveProfileName(name);
-
-    for (const p of PRESETS) {
-        calibratedBpms[p] = null;
-    }
-
-    for (const [pStr, bpmVal] of Object.entries(profile)) {
-        const p = Number(pStr);
-        if (PRESETS.includes(p)) {
-            calibratedBpms[p] = roundBpm(Number(bpmVal));
+        const validation = engine.validatePoint(savedPreset, savedBpm);
+        if (!validation.ok) {
+            showTemporaryOverlayMessage(validation.error, 3000);
+            return;
         }
-    }
-    buildPresetButtons();
 
-    syncActiveProfile(profile);
+        engine.commitPoint(savedPreset, validation.savedBpm);
+        updateSaveButtonState();
+        clearTapsUi();
 
-    const first = PRESETS.find(
-        (p) => calibratedBpms[p] !== undefined && calibratedBpms[p] !== null
-    );
-    if (first && els.presetsContainer) {
-        const btn = els.presetsContainer.querySelector(
-            `button[data-preset="${first}"]`
-        );
-        if (btn) selectPreset(first, btn);
-    } else {
-        state.selectedPreset = null;
-        enableManualBpmButtons(false);
-        updateInfoDisplays();
+        buildPresetButtons();
+        refreshDisplays();
+
+        if (savedBpm >= 270) {
+            showTemporaryOverlayMessage(
+                `Point set ${savedPreset}%: ${savedBpm} BPM (Warning: >= 270 BPM — verify you aren't tapping double-time). Click Save to persist.`,
+                3000
+            );
+        } else {
+            showTemporaryOverlayMessage(
+                `Point set ${savedPreset}%: ${savedBpm} BPM (click Save to persist)`,
+                1800
+            );
+        }
+    } finally {
+        engine.setSavingPoint(false);
     }
-    refreshDisplays();
 }
 
-function getProfileName() {
-    return els.profileName?.value.trim() || els.profileSelect?.value || '';
-}
-
-// ── Preset Buttons ─────────────────────────────────────────────────────
 function buildPresetButtons() {
     if (!els.presetsContainer) return;
     els.presetsContainer.innerHTML = '';
+
+    const limit = engine.getEffectiveMaxLimit();
+    const { calibratedBpms, selectedPreset } = engine.getState();
+
     for (const p of PRESETS) {
+        const allowed = p <= limit;
         const btn = document.createElement('button');
         btn.textContent = `${p}%`;
         btn.className = 'preset-btn';
         btn.setAttribute('data-preset', p);
+        btn.disabled = !allowed;
 
         if (calibratedBpms[p] !== undefined && calibratedBpms[p] !== null) {
             btn.style.border = '2px solid #4CAF50';
@@ -613,7 +401,13 @@ function buildPresetButtons() {
             btn.style.border = '2px dashed #777';
         }
 
-        if (state.selectedPreset === p) {
+        if (!allowed) {
+            btn.style.opacity = '0.4';
+            btn.style.cursor = 'not-allowed';
+            btn.title = `Disabled: exceeds Max Intensity Limit (${limit}%)`;
+        }
+
+        if (selectedPreset === p && allowed) {
             btn.classList.add('active');
         }
 
@@ -622,13 +416,121 @@ function buildPresetButtons() {
     }
 }
 
-function resetBpms() {
-    for (const p of PRESETS) {
-        calibratedBpms[p] = null;
-    }
-    clearTaps();
+// ── Calibration Start/Stop ─────────────────────────────────────────────
+export async function startCalibration() {
+    const state = engine.getState();
+    if (!state.selectedPreset || state.running || state.starting) return;
 
-    state.selectedPreset = null;
+    engine.setStarting(true);
+    spinner.ensureAudio();
+
+    if (els.startBtn) els.startBtn.disabled = true;
+
+    try {
+        const limit = await fetchServerMaxLimit();
+        if (limit !== null) engine.setServerMaxLimit(limit);
+
+        if (!engine.getState().starting) return;
+
+        const currentPreset = engine.getState().selectedPreset;
+        if (!engine.isPresetAllowed(currentPreset)) {
+            const effectiveLimit = engine.getEffectiveMaxLimit();
+            handleLimitUpdate();
+            showTemporaryOverlayMessage(
+                `Cannot start ${currentPreset}% preset: Max Intensity Limit is ${effectiveLimit}%. Increase the limit in Settings first.`,
+                3000
+            );
+            return;
+        }
+
+        engine.setRunning(true);
+        engine.sendPresetIntensity(currentPreset);
+
+        updateInfoDisplays();
+        spinner.start();
+        if (els.startBtn) els.startBtn.disabled = true;
+        if (els.stopBtn) els.stopBtn.disabled = false;
+    } finally {
+        engine.setStarting(false);
+    }
+}
+
+export function stopCalibration() {
+    engine.setStarting(false);
+    const { running, selectedPreset } = engine.getState();
+
+    if (!running) {
+        if (els.startBtn) {
+            els.startBtn.disabled =
+                !selectedPreset || !engine.isPresetAllowed(selectedPreset);
+        }
+        if (els.stopBtn) els.stopBtn.disabled = true;
+        return;
+    }
+
+    engine.setRunning(false);
+    spinner.stop();
+    engine.sendStopCommand();
+
+    updateInfoDisplays();
+    if (els.startBtn) {
+        els.startBtn.disabled =
+            !selectedPreset || !engine.isPresetAllowed(selectedPreset);
+    }
+    if (els.stopBtn) els.stopBtn.disabled = true;
+}
+
+// ── Profiles ───────────────────────────────────────────────────────────
+async function loadProfilesFromServer() {
+    const data = await fetchCalibrationProfiles();
+    if (!data) return;
+
+    engine.setProfiles(data);
+    if (!els.profileSelect) return;
+
+    els.profileSelect.innerHTML = '';
+
+    const noneOpt = document.createElement('option');
+    noneOpt.value = '';
+    noneOpt.textContent = '(none)';
+    els.profileSelect.appendChild(noneOpt);
+
+    for (const name of Object.keys(data)) {
+        const opt = document.createElement('option');
+        opt.value = name;
+        opt.textContent = name;
+        els.profileSelect.appendChild(opt);
+    }
+}
+
+export async function saveProfileToServer(name) {
+    if (!name || engine.getState().savingProfile) return false;
+    engine.setSavingProfile(true);
+
+    const bpms = engine.buildSavePayloadBpms();
+
+    try {
+        const ok = await saveCalibrationProfile(name, bpms);
+        if (!ok) return false;
+
+        engine.setProfileEntry(name, bpms);
+        engine.setDirty(false);
+        updateSaveButtonState();
+
+        await loadProfilesFromServer();
+        if (els.profileSelect) els.profileSelect.value = name;
+        await applyProfile(name);
+        return true;
+    } finally {
+        engine.setSavingProfile(false);
+    }
+}
+
+function resetBpmsUi() {
+    engine.resetAllBpms();
+    updateSaveButtonState();
+    clearTapsUi();
+
     enableManualBpmButtons(false);
     buildPresetButtons();
 
@@ -637,163 +539,80 @@ function resetBpms() {
     if (els.theoreticalBpm) els.theoreticalBpm.textContent = '—';
     if (els.measuredBpm) els.measuredBpm.textContent = '—';
     if (els.savePointBtn) els.savePointBtn.disabled = true;
+    if (els.startBtn && !engine.getState().running) {
+        els.startBtn.disabled = true;
+    }
     refreshDisplays();
 }
 
-// ── Mapping Graph ──────────────────────────────────────────────────────
-function renderMappingGraph() {
-    const canvas = document.getElementById('mapping-canvas');
-    if (!canvas) return;
-
-    const dpr = window.devicePixelRatio || 1;
-    const cssWidth = canvas.clientWidth;
-    const cssHeight = 120;
-    canvas.width = Math.floor(cssWidth * dpr);
-    canvas.height = Math.floor(cssHeight * dpr);
-    canvas.style.height = `${cssHeight}px`;
-
-    const ctx = canvas.getContext('2d');
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, cssWidth, cssHeight);
-
-    const pad = 12;
-    const iRange = 100;
-    const bRange = 270;
-
-    const xFor = (i) => pad + (i / iRange) * (cssWidth - pad * 2);
-    const yFor = (b) => cssHeight - pad - (b / bRange) * (cssHeight - pad * 2);
-
-    ctx.strokeStyle = '#333';
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    for (let j = 0; j <= 4; j++) {
-        const x = xFor(j * 25);
-        ctx.moveTo(x, pad);
-        ctx.lineTo(x, cssHeight - pad);
-
-        const y = yFor(j * 60);
-        ctx.moveTo(pad, y);
-        ctx.lineTo(cssWidth - pad, y);
-    }
-    ctx.stroke();
-
-    function drawPolyline(points, lineColor, dotColor) {
-        if (points.length === 0) return;
-
-        ctx.strokeStyle = lineColor;
-        ctx.lineWidth = 2;
-        ctx.beginPath();
-        ctx.moveTo(xFor(points[0][0]), yFor(points[0][1]));
-        for (let i = 1; i < points.length; i++) {
-            ctx.lineTo(xFor(points[i][0]), yFor(points[i][1]));
-        }
-        ctx.stroke();
-
-        for (const pt of points) {
-            ctx.beginPath();
-            ctx.arc(xFor(pt[0]), yFor(pt[1]), 3, 0, Math.PI * 2);
-            ctx.fillStyle = dotColor;
-            ctx.fill();
-        }
+export async function applyProfile(name) {
+    const profile = engine.getProfile(name);
+    if (!profile) {
+        resetBpmsUi();
+        setActiveProfileName('');
+        updateSettingsActiveProfileDisplay();
+        await syncActiveProfile({});
+        return;
     }
 
-    const baselinePoints = bpmMapping.map(([bpm, intensity]) => [
-        intensity,
-        roundBpm(bpm)
-    ]);
-    drawPolyline(baselinePoints, 'rgba(0,200,0,0.95)', '#fff');
+    engine.applyProfileData(profile);
+    updateSaveButtonState();
+    setActiveProfileName(name);
+    updateSettingsActiveProfileDisplay();
+    buildPresetButtons();
 
-    const calPoints = getCalibratedPoints();
-    const plottedCalPoints = calPoints.map(([bpm, intensity]) => [
-        intensity,
-        roundBpm(bpm)
-    ]);
-    if (plottedCalPoints.length > 1) {
-        drawPolyline(
-            plottedCalPoints,
-            'rgba(255,140,0,0.95)',
-            'rgba(255,140,0,0.95)'
+    const syncPromise = syncActiveProfile(profile);
+
+    const first = engine.findFirstAllowedCalibratedPreset();
+    if (first && els.presetsContainer) {
+        const btn = els.presetsContainer.querySelector(
+            `button[data-preset="${first}"]`
         );
-    }
-
-    ctx.fillStyle = '#ddd';
-    ctx.font = '10px sans-serif';
-    ctx.fillText('0%', pad, cssHeight - 2);
-    ctx.fillText('100%', cssWidth - pad - 24, cssHeight - 2);
-    ctx.fillText('Intensity →', cssWidth / 2 - 30, cssHeight - 2);
-
-    ctx.save();
-    ctx.translate(6, cssHeight / 2 + 15);
-    ctx.rotate(-Math.PI / 2);
-    ctx.fillText('BPM', 0, 0);
-    ctx.restore();
-
-    const legendLeft = cssWidth - pad - 120;
-    const legendTop = 12;
-    ctx.textBaseline = 'middle';
-    ctx.fillStyle = 'rgba(0,200,0,0.95)';
-    ctx.fillRect(legendLeft, legendTop, 8, 8);
-    ctx.fillStyle = '#ddd';
-    ctx.fillText('Baseline', legendLeft + 12, legendTop + 4);
-    ctx.fillStyle = 'rgba(255,140,0,0.95)';
-    ctx.fillRect(legendLeft + 60, legendTop, 8, 8);
-    ctx.fillStyle = '#ddd';
-    ctx.fillText('Calibrated', legendLeft + 72, legendTop + 4);
-    ctx.textBaseline = 'alphabetic';
-}
-
-function getCalibratedPoints() {
-    const points = [[0.0, 0.0]];
-
-    const activePresets = PRESETS.filter(
-        (p) =>
-            calibratedBpms[p] !== undefined &&
-            calibratedBpms[p] !== null &&
-            calibratedBpms[p] > 0
-    );
-
-    for (const p of activePresets) {
-        points.push([roundBpm(calibratedBpms[p]), Number(p)]);
-    }
-
-    points.sort((a, b) => a[0] - b[0]);
-    return points;
-}
-
-async function syncActiveProfile(bpms) {
-    try {
-        await fetch('/api/calibration-activate', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ bpms })
-        });
-        if (getCurrentFunscriptUrl()) {
-            await loadFunscript(getCurrentFunscriptUrl());
+        if (btn) selectPreset(first, btn);
+    } else {
+        engine.setSelectedPreset(null);
+        enableManualBpmButtons(false);
+        if (els.startBtn && !engine.getState().running) {
+            els.startBtn.disabled = true;
         }
-    } catch (err) {
-        console.error('Failed to sync active profile to server', err);
+        updateInfoDisplays();
     }
+
+    refreshDisplays();
+    await syncPromise;
 }
 
+function getProfileName() {
+    return els.profileName?.value.trim() || els.profileSelect?.value || '';
+}
+
+// ── Event Binding ──────────────────────────────────────────────────────
 function bindEventListeners() {
     if (listenersBound) return;
     listenersBound = true;
 
     if (els.startBtn) addPressListener(els.startBtn, startCalibration);
     if (els.stopBtn) addPressListener(els.stopBtn, stopCalibration);
-    if (els.resetBtn) addPressListener(els.resetBtn, clearTaps);
-    if (els.syncSpinnerBtn)
-        addPressListener(els.syncSpinnerBtn, () => resetSpinner(true));
+    if (els.resetBtn) addPressListener(els.resetBtn, clearTapsUi);
+    if (els.syncSpinnerBtn) {
+        addPressListener(els.syncSpinnerBtn, () =>
+            spinner.reset(true, engine.getState().running)
+        );
+    }
     if (els.savePointBtn) addPressListener(els.savePointBtn, savePoint);
 
-    if (els.bpmDec5Btn)
-        addPressListener(els.bpmDec5Btn, () => adjustManualBpm(-5));
-    if (els.bpmDecBtn)
-        addPressListener(els.bpmDecBtn, () => adjustManualBpm(-1));
-    if (els.bpmIncBtn)
-        addPressListener(els.bpmIncBtn, () => adjustManualBpm(1));
-    if (els.bpmInc5Btn)
-        addPressListener(els.bpmInc5Btn, () => adjustManualBpm(5));
+    if (els.bpmDec5Btn) {
+        addPressListener(els.bpmDec5Btn, () => handleAdjustManualBpm(-5));
+    }
+    if (els.bpmDecBtn) {
+        addPressListener(els.bpmDecBtn, () => handleAdjustManualBpm(-1));
+    }
+    if (els.bpmIncBtn) {
+        addPressListener(els.bpmIncBtn, () => handleAdjustManualBpm(1));
+    }
+    if (els.bpmInc5Btn) {
+        addPressListener(els.bpmInc5Btn, () => handleAdjustManualBpm(5));
+    }
 
     if (els.spinner) {
         addPressListener(els.spinner, handleSpinnerTap);
@@ -805,42 +624,46 @@ function bindEventListeners() {
         });
     }
 
-    // Mobile Big Tap Pad
-    const tapPad = document.getElementById('tap-pad');
-    if (tapPad) {
-        addPressListener(tapPad, handleSpinnerTap);
-    }
-
     if (els.profileSelect) {
         els.profileSelect.addEventListener('change', () => {
-            applyProfile(els.profileSelect.value);
+            void applyProfile(els.profileSelect.value);
         });
     }
 
     if (els.profileName) {
-        els.profileName.addEventListener('keyup', (e) => {
+        els.profileName.addEventListener('keyup', async (e) => {
             if (e.key === 'Enter') {
                 const name = els.profileName.value.trim();
-                if (name) {
-                    saveProfileToServer(name).then(() => {
-                        els.profileName.value = '';
-                        showTemporaryOverlayMessage(
-                            `Profile "${name}" saved & active!`,
-                            2500
-                        );
-                    });
+                if (!name) return;
+                const saved = await saveProfileToServer(name);
+                if (saved) {
+                    els.profileName.value = '';
+                    showTemporaryOverlayMessage(
+                        `Profile "${name}" saved & active!`,
+                        2500
+                    );
+                } else {
+                    showTemporaryOverlayMessage(
+                        `Failed to save profile "${name}".`,
+                        2500
+                    );
                 }
             }
         });
     }
 
-    // Dedicated Save Profile Button (mobile-friendly)
-    const saveProfileBtn = document.getElementById('save-profile-btn');
-    if (saveProfileBtn) {
-        addPressListener(saveProfileBtn, async () => {
+    if (els.saveProfileBtn) {
+        addPressListener(els.saveProfileBtn, async () => {
             const name = getProfileName();
-            if (name) {
-                await saveProfileToServer(name);
+            if (!name) {
+                showTemporaryOverlayMessage(
+                    'Please enter a profile name',
+                    2000
+                );
+                return;
+            }
+            const saved = await saveProfileToServer(name);
+            if (saved) {
                 if (els.profileName) els.profileName.value = '';
                 showTemporaryOverlayMessage(
                     `Profile "${name}" saved & active!`,
@@ -848,64 +671,86 @@ function bindEventListeners() {
                 );
             } else {
                 showTemporaryOverlayMessage(
-                    'Please enter a profile name',
-                    2000
+                    `Failed to save profile "${name}".`,
+                    2500
                 );
             }
         });
     }
+
+    window.addEventListener('max-intensity-limit-changed', (e) => {
+        const val = Number(e.detail?.limit);
+        if (Number.isFinite(val)) {
+            engine.setServerMaxLimit(val);
+        }
+        handleLimitUpdate();
+    });
+
+    window.addEventListener('ws-status', async (e) => {
+        if (e.detail?.status === 'connected') {
+            const limit = await fetchServerMaxLimit();
+            if (limit !== null) engine.setServerMaxLimit(limit);
+            handleLimitUpdate();
+        }
+    });
 }
 
 // ── Public API ─────────────────────────────────────────────────────────
-
-export async function saveCalibrationOnClose() {
-    const name = getProfileName();
-    if (name) {
-        await saveProfileToServer(name);
-    }
-}
-
 export async function setupCalibration() {
     initElements();
     bindEventListeners();
 
-    for (const p of PRESETS) {
-        calibratedBpms[p] = null;
-    }
+    engine.resetAllBpms();
+    updateSaveButtonState();
+
+    const limit = await fetchServerMaxLimit();
+    if (limit !== null) engine.setServerMaxLimit(limit);
 
     buildPresetButtons();
     renderMappingList();
 
-    await loadBpmMapping();
+    const mapping = await fetchBpmMapping();
+    if (mapping) {
+        engine.setBpmMapping(mapping.points, mapping.lut);
+    }
+
     await loadProfilesFromServer();
 
     const activeName = getActiveProfileName();
-    if (activeName && calibrationProfiles[activeName]) {
+    if (activeName && engine.getProfile(activeName)) {
         if (els.profileSelect) els.profileSelect.value = activeName;
-        applyProfile(activeName);
+        await applyProfile(activeName);
     } else if (els.profileSelect && els.profileSelect.value) {
-        applyProfile(els.profileSelect.value);
+        await applyProfile(els.profileSelect.value);
     } else {
         updateSettingsActiveProfileDisplay();
     }
 
+    const { selectedPreset } = engine.getState();
+
     if (els.stopBtn) els.stopBtn.disabled = true;
-    if (els.startBtn) els.startBtn.disabled = false;
+    if (els.startBtn) {
+        els.startBtn.disabled =
+            !selectedPreset || !engine.isPresetAllowed(selectedPreset);
+    }
     if (els.savePointBtn) els.savePointBtn.disabled = true;
-    enableManualBpmButtons(Boolean(state.selectedPreset));
+    enableManualBpmButtons(
+        Boolean(selectedPreset) && engine.isPresetAllowed(selectedPreset)
+    );
 
     if (els.selectedPreset) {
-        els.selectedPreset.textContent = state.selectedPreset
-            ? `${state.selectedPreset}`
+        els.selectedPreset.textContent = selectedPreset
+            ? `${selectedPreset}`
             : '—';
     }
     if (els.sentIntensity) els.sentIntensity.textContent = '—';
     if (els.theoreticalBpm) {
-        els.theoreticalBpm.textContent = state.selectedPreset
-            ? String(roundBpm(intensityToBpm(state.selectedPreset)))
+        els.theoreticalBpm.textContent = selectedPreset
+            ? String(roundBpm(engine.intensityToBpm(selectedPreset)))
             : '—';
     }
     if (els.measuredBpm) els.measuredBpm.textContent = '—';
-    clearTaps();
+
+    clearTapsUi();
     refreshDisplays();
 }

@@ -6,14 +6,10 @@
 //! a tree structure representing the file system hierarchy. It's primarily used
 //! to display video files in the web interface.
 
-use crate::handlers::video_stats::VideoUserStats;
 use crate::funscript::structs::FunscriptStats;
+use crate::handlers::video_stats::VideoUserStats;
 use serde::Serialize;
-use std::{
-    fs, io,
-    path::{Path, PathBuf},
-};
-use walkdir::WalkDir;
+use std::{fs, io, path::Path};
 
 #[derive(Serialize, Debug, Clone)]
 pub struct FileNode {
@@ -64,6 +60,10 @@ pub fn build_directory_tree(path: &Path, relative_path: &str) -> io::Result<File
         let file_type = entry.file_type()?;
         let name = entry.file_name().to_string_lossy().to_string();
 
+        if name.starts_with('.') || file_type.is_symlink() {
+            continue;
+        }
+
         if file_type.is_dir() && name.eq_ignore_ascii_case("funscripts") {
             continue;
         }
@@ -72,7 +72,7 @@ pub fn build_directory_tree(path: &Path, relative_path: &str) -> io::Result<File
 
         let node = if file_type.is_dir() {
             build_directory_tree(&entry.path(), &child_relative_path)?
-        } else if file_type.is_file() {
+        } else if file_type.is_file() && crate::utils::is_video_filename(&name) {
             FileNode {
                 name,
                 path: child_relative_path,
@@ -104,11 +104,34 @@ pub fn build_directory_tree(path: &Path, relative_path: &str) -> io::Result<File
     })
 }
 
-pub fn get_all_file_paths(base_path: &Path) -> Vec<PathBuf> {
-    WalkDir::new(base_path)
-        .into_iter()
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().is_file())
-        .map(|e| e.into_path())
-        .collect()
+pub fn get_videos_in_dir(base_path: &Path, relative_dir: &str) -> io::Result<Vec<FileNode>> {
+    let clean_rel = relative_dir.trim_matches('/');
+    let target_dir = if clean_rel.is_empty() {
+        fs::canonicalize(base_path)?
+    } else {
+        crate::utils::resolve_safe_existing_dir_sync(base_path, clean_rel)?
+    };
+
+    let mut files = Vec::new();
+    for entry in fs::read_dir(&target_dir)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        if file_type.is_file() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !crate::utils::is_video_filename(&name) {
+                continue;
+            }
+            let path = join_relative_path(clean_rel, &name);
+            files.push(FileNode {
+                name,
+                path,
+                is_dir: false,
+                stats: None,
+                user_stats: None,
+                children: None,
+            });
+        }
+    }
+
+    Ok(files)
 }

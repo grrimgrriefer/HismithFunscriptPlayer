@@ -18,10 +18,12 @@ import {
     refreshVariantsForCurrentVideo,
     updateIntensityDisplay,
     setSBSMode,
-    isHardLimitUnlocked
+    isHardLimitUnlocked,
+    isLoopEnabled
 } from './settings_menu.js';
 import {
     lerp,
+    formatVideoTitle,
     toVideoUrl,
     toFunscriptUrl,
     updateSbsPlayingState,
@@ -34,7 +36,6 @@ import {
     recordView,
     trackPlayTick,
     resetPlayTick,
-    getPlayedVideos,
     checkAndTriggerAutoLike
 } from './video_stats_tracker.js';
 import {
@@ -43,7 +44,12 @@ import {
     hideNextVideoOverlay,
     isOverlayVisible
 } from './recommendation_overlay.js';
-import { getNodeByPath } from './directory_tree.js';
+import {
+    getNodeByPath,
+    getCurrentVideoPath,
+    getPlayedVideos,
+    setSettingsButtonVisible
+} from './player_store.js';
 
 const urlParams = new URLSearchParams(window.location.search);
 const DISABLE_FULLSCREEN = ['1', 'true', 'yes'].includes(
@@ -54,9 +60,8 @@ const TRANSITION_DURATION = 1000;
 const state = {
     currentAnimationFrame: null,
     cancelAnimationTimeout: null,
-    transitionStartTime: Date.now(),
+    transitionStartTime: 0,
     transitionTargetValue: 1,
-    currentVideoRelativePath: null,
     funscriptEndCancelled: false,
     videoEndedCancelled: false
 };
@@ -73,16 +78,7 @@ function updatePauseOverlayInfo(relativePath) {
     }
 
     const node = getNodeByPath(relativePath);
-    let name = node?.name;
-    if (!name) {
-        const rawPart = relativePath.split('/').pop() || relativePath;
-        try {
-            name = decodeURIComponent(rawPart);
-        } catch {
-            name = rawPart;
-        }
-    }
-    const cleanTitle = name.replace(/\.[^/.]+$/, '');
+    const cleanTitle = formatVideoTitle(relativePath, node?.name, '');
     titleEl.textContent = cleanTitle;
     titleEl.title = cleanTitle;
 }
@@ -95,7 +91,7 @@ function showPauseOverlay() {
     const overlay = document.getElementById('video-pause-overlay');
     if (!overlay) return;
 
-    updatePauseOverlayInfo(state.currentVideoRelativePath);
+    updatePauseOverlayInfo(getCurrentVideoPath());
     updateIntensityDisplay();
     overlay.classList.remove('hidden');
 }
@@ -114,7 +110,7 @@ function initPauseOverlayEvents() {
             e.stopPropagation();
             const videoElement = document.querySelector('#video-player video');
             if (videoElement) {
-                triggerNextVideoOverlay(videoElement);
+                triggerNextVideoOverlay(videoElement, false);
             }
         };
     }
@@ -155,7 +151,9 @@ function updateProgressBars(videoElement) {
 
     const currentTime = videoElement.currentTime * 1000;
     const intensity = getCurrentIntensity(currentTime);
-    renderIntensityGraphHUD(currentTime);
+    if (!isOverlayVisible()) {
+        renderIntensityGraphHUD(currentTime);
+    }
 
     const elapsed = Date.now() - state.transitionStartTime;
     const progress = Math.abs(
@@ -223,7 +221,7 @@ function startNextVideo(videoNode) {
     }
 
     const currentVideoEl = document.querySelector('#video-player video');
-    checkAndTriggerAutoLike(currentVideoEl, state.currentVideoRelativePath);
+    checkAndTriggerAutoLike(currentVideoEl, getCurrentVideoPath());
 
     hideNextVideoOverlay();
     playVideo(
@@ -234,12 +232,13 @@ function startNextVideo(videoNode) {
     );
 }
 
-function triggerNextVideoOverlay(videoElement) {
+function triggerNextVideoOverlay(videoElement, autoAdvance = true) {
     hidePauseOverlay();
     exitFullscreen();
     showNextVideoOverlay({
-        currentVideoRelativePath: state.currentVideoRelativePath,
+        currentVideoRelativePath: getCurrentVideoPath(),
         playedVideos: getPlayedVideos(),
+        autoAdvance,
         onSelectVideo: (candidate) => startNextVideo(candidate),
         onReplay: () => {
             if (videoElement) {
@@ -279,7 +278,6 @@ export async function playVideo(
     relativePath,
     autoplay = false
 ) {
-    state.currentVideoRelativePath = relativePath;
     state.funscriptEndCancelled = false;
     state.videoEndedCancelled = false;
 
@@ -289,7 +287,13 @@ export async function playVideo(
     const errorOverlay = document.getElementById('video-error-overlay');
     if (errorOverlay) errorOverlay.classList.add('hidden');
 
+    if (state.cancelAnimationTimeout) {
+        clearTimeout(state.cancelAnimationTimeout);
+        state.cancelAnimationTimeout = null;
+    }
     cancelCurrentAnimation();
+    state.transitionStartTime = 0;
+    state.transitionTargetValue = 1;
     sendDeviceCommand(0, 0);
     updateSbsPlayingState();
 
@@ -301,9 +305,9 @@ export async function playVideo(
     videoElement.controls = true;
     videoElement.playsInline = true;
     videoElement.autoplay = false;
+    videoElement.loop = isLoopEnabled();
 
-    videoPlayer.innerHTML = '';
-    videoPlayer.appendChild(videoElement);
+    videoPlayer.replaceChildren(videoElement);
 
     let spinner = document.getElementById('loading-spinner');
     if (!spinner) {
@@ -316,6 +320,12 @@ export async function playVideo(
     videoElement.onseeking = () => {
         state.funscriptEndCancelled = false;
         state.videoEndedCancelled = false;
+    };
+
+    videoElement.onseeked = () => {
+        if (videoElement.paused && !isOverlayVisible()) {
+            renderIntensityGraphHUD(videoElement.currentTime * 1000);
+        }
     };
 
     videoElement.onplay = () => {
@@ -350,10 +360,16 @@ export async function playVideo(
 
     videoElement.onpause = () => {
         resetPlayTick();
-        state.cancelAnimationTimeout = setTimeout(
-            cancelCurrentAnimation,
-            TRANSITION_DURATION + 100
-        );
+        if (state.cancelAnimationTimeout) {
+            clearTimeout(state.cancelAnimationTimeout);
+        }
+        state.cancelAnimationTimeout = setTimeout(() => {
+            cancelCurrentAnimation();
+            state.cancelAnimationTimeout = null;
+            if (videoElement.paused) {
+                sendDeviceCommand(0, 0);
+            }
+        }, TRANSITION_DURATION + 100);
         state.transitionStartTime = Date.now();
         state.transitionTargetValue = 1;
 
@@ -409,20 +425,20 @@ export async function playVideo(
 
         await funscriptPromise;
         updateIntensityDisplay();
-        renderIntensityGraphHUD(0);
-        updateProgressBars(videoElement);
+        renderIntensityGraphHUD(videoElement.currentTime * 1000);
         refreshVariantsForCurrentVideo();
 
         if (autoplay) {
-            videoElement
-                .play()
-                .catch((e) => console.warn('Autoplay blocked:', e));
-        } else {
+            videoElement.play().catch((e) => {
+                console.warn('Autoplay blocked:', e);
+                showPauseOverlay();
+            });
+        } else if (videoElement.paused) {
             showPauseOverlay();
         }
     };
 
     document.getElementById('directory-container').classList.add('hidden');
     document.getElementById('video-container').classList.remove('hidden');
-    document.getElementById('settings-button').style.display = 'block';
+    setSettingsButtonVisible(true);
 }

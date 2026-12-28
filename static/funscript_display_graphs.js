@@ -2,8 +2,8 @@
 
 import {
     getAbsoluteMaximum,
-    funscriptActions,
-    intensityActions,
+    getFunscriptActions,
+    getIntensityActions,
     getCurrentIntensity,
     getCurrentVideoMaxIntensity
 } from './funscript_handler.js';
@@ -45,6 +45,8 @@ function resizeCanvas(canvas) {
 
 export function renderIntensityGraphHUD(currentTime) {
     const canvas = document.getElementById('funscript-canvas');
+    const funscriptActions = getFunscriptActions();
+    const intensityActions = getIntensityActions();
     if (!canvas || !funscriptActions || !intensityActions) return;
 
     const rawMax = getCurrentVideoMaxIntensity();
@@ -64,6 +66,7 @@ export function renderIntensityGraphHUD(currentTime) {
     drawBackground(ctx, width, height);
     drawIntensityCurve(
         ctx,
+        intensityActions,
         startTime,
         endTime,
         scaleX,
@@ -76,6 +79,7 @@ export function renderIntensityGraphHUD(currentTime) {
     );
     const hit = drawBeatCircles(
         ctx,
+        funscriptActions,
         startTime,
         endTime,
         scaleX,
@@ -97,6 +101,7 @@ function drawBackground(ctx, width, height) {
 
 function drawIntensityCurve(
     ctx,
+    intensityActions,
     startTime,
     endTime,
     scaleX,
@@ -153,7 +158,15 @@ function drawIntensityCurve(
     ctx.stroke();
 }
 
-function drawBeatCircles(ctx, startTime, endTime, scaleX, height, progressX) {
+function drawBeatCircles(
+    ctx,
+    funscriptActions,
+    startTime,
+    endTime,
+    scaleX,
+    height,
+    progressX
+) {
     ctx.beginPath();
     ctx.fillStyle = 'rgba(0, 122, 0, 0.5)';
     ctx.strokeStyle = 'rgb(255, 255, 255)';

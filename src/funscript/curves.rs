@@ -1,4 +1,4 @@
-// src/funscript/curve.rs
+// src/funscript/curves.rs
 
 use crate::funscript::structs::{Action, BpmIntensityPoint};
 use crate::funscript::generation::merge_same_position_runs;
@@ -177,8 +177,7 @@ pub fn window_intensity(
     }
 
     let bpm = (total_change / 200.0) * (60.0 / duration_sec);
-    let raw_intensity = bpm_to_intensity(bpm);
-    get_calibrated_intensity(raw_intensity, cal_points)
+    calibrate_bpm(bpm, cal_points)
 }
 
 pub fn actions_to_intensity_curve(actions: &[Action], cal_points: &[(f64, f64)]) -> Vec<Action> {
@@ -251,6 +250,29 @@ fn is_binary_script(actions: &[Action]) -> bool {
     })
 }
 
+pub fn calibrate_bpm(bpm: f64, cal_points: &[(f64, f64)]) -> f64 {
+    if !bpm.is_finite() || bpm <= 0.0 {
+        return 0.0;
+    }
+
+    if cal_points.len() <= 1 {
+        return bpm_to_intensity(bpm);
+    }
+
+    if let Some(&(last_bpm, last_intensity)) = cal_points.last() {
+        if bpm > last_bpm && last_intensity > 0.0 && last_intensity < 100.0 {
+            let top_bpm = if last_bpm < 270.0 {
+                270.0
+            } else {
+                last_bpm * (100.0 / last_intensity)
+            };
+            return interpolate_table(&[(last_bpm, last_intensity), (top_bpm, 100.0)], bpm);
+        }
+    }
+
+    interpolate_table(cal_points, bpm)
+}
+
 pub fn get_calibrated_intensity(raw_intensity: f64, cal_points: &[(f64, f64)]) -> f64 {
     if cal_points.len() <= 1 {
         return raw_intensity;
@@ -261,11 +283,5 @@ pub fn get_calibrated_intensity(raw_intensity: f64, cal_points: &[(f64, f64)]) -
         return 0.0;
     }
 
-    if let Some(&(last_bpm, last_intensity)) = cal_points.last() {
-        if last_bpm < 270.0 && bpm > last_bpm {
-            return interpolate_table(&[(last_bpm, last_intensity), (270.0, 100.0)], bpm);
-        }
-    }
-
-    interpolate_table(cal_points, bpm)
+    calibrate_bpm(bpm, cal_points)
 }

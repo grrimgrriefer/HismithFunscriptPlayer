@@ -1,6 +1,6 @@
 // src/handlers/video_stats.rs
 
-use crate::utils;
+use crate::{AppConfig, utils};
 use actix_web::{HttpResponse, Responder, web};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -51,15 +51,15 @@ pub type VideoStatsMap = HashMap<String, VideoUserStats>;
 pub enum StatsCommand {
     RecordView {
         path: String,
-        responder: oneshot::Sender<VideoUserStats>,
+        responder: oneshot::Sender<Result<VideoUserStats, String>>,
     },
     RecordLike {
         path: String,
-        responder: oneshot::Sender<VideoUserStats>,
+        responder: oneshot::Sender<Result<VideoUserStats, String>>,
     },
     RecordUnlike {
         path: String,
-        responder: oneshot::Sender<VideoUserStats>,
+        responder: oneshot::Sender<Result<VideoUserStats, String>>,
     },
     GetStats {
         responder: oneshot::Sender<VideoStatsMap>,
@@ -76,31 +76,34 @@ impl StatsQueue {
         Self { sender }
     }
 
-    pub async fn record_view(&self, path: String) -> Result<VideoUserStats, &'static str> {
+    pub async fn record_view(&self, path: String) -> Result<VideoUserStats, String> {
         let (tx, rx) = oneshot::channel();
         self.sender
             .send(StatsCommand::RecordView { path, responder: tx })
             .await
-            .map_err(|_| "Stats worker disconnected")?;
-        rx.await.map_err(|_| "Failed to receive worker response")
+            .map_err(|_| "Stats worker disconnected".to_string())?;
+        rx.await
+            .map_err(|_| "Failed to receive worker response".to_string())?
     }
 
-    pub async fn record_like(&self, path: String) -> Result<VideoUserStats, &'static str> {
+    pub async fn record_like(&self, path: String) -> Result<VideoUserStats, String> {
         let (tx, rx) = oneshot::channel();
         self.sender
             .send(StatsCommand::RecordLike { path, responder: tx })
             .await
-            .map_err(|_| "Stats worker disconnected")?;
-        rx.await.map_err(|_| "Failed to receive worker response")
+            .map_err(|_| "Stats worker disconnected".to_string())?;
+        rx.await
+            .map_err(|_| "Failed to receive worker response".to_string())?
     }
 
-    pub async fn record_unlike(&self, path: String) -> Result<VideoUserStats, &'static str> {
+    pub async fn record_unlike(&self, path: String) -> Result<VideoUserStats, String> {
         let (tx, rx) = oneshot::channel();
         self.sender
             .send(StatsCommand::RecordUnlike { path, responder: tx })
             .await
-            .map_err(|_| "Stats worker disconnected")?;
-        rx.await.map_err(|_| "Failed to receive worker response")
+            .map_err(|_| "Stats worker disconnected".to_string())?;
+        rx.await
+            .map_err(|_| "Failed to receive worker response".to_string())?
     }
 
     pub async fn get_stats(&self) -> Result<VideoStatsMap, &'static str> {
@@ -113,6 +116,17 @@ impl StatsQueue {
     }
 }
 
+fn restore_entry(stats: &mut VideoStatsMap, path: String, prev: Option<VideoUserStats>) {
+    match prev {
+        Some(old) => {
+            stats.insert(path, old);
+        }
+        None => {
+            stats.remove(&path);
+        }
+    }
+}
+
 pub async fn run_stats_worker(
     base_dir: PathBuf,
     mut receiver: mpsc::Receiver<StatsCommand>,
@@ -122,37 +136,71 @@ pub async fn run_stats_worker(
     while let Some(cmd) = receiver.recv().await {
         match cmd {
             StatsCommand::RecordView { path, responder } => {
-                let entry = stats.entry(path).or_default();
-                entry.views += 1;
-                entry.last_watched = Some(
-                    SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs(),
-                );
-                let updated = entry.clone();
-                if let Err(e) = write_video_stats(&base_dir, &stats).await {
-                    log::error!("Failed to persist stats: {e}");
-                }
-                let _ = responder.send(updated);
+                let prev = stats.get(&path).cloned();
+                let updated = {
+                    let entry = stats.entry(path.clone()).or_default();
+                    entry.views += 1;
+                    entry.last_watched = Some(
+                        SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_secs(),
+                    );
+                    entry.clone()
+                };
+
+                let result = match write_video_stats(&base_dir, &stats).await {
+                    Ok(()) => Ok(updated),
+                    Err(e) => {
+                        log::error!("Failed to persist stats: {e}");
+                        restore_entry(&mut stats, path, prev);
+                        Err(e)
+                    }
+                };
+                let _ = responder.send(result);
             }
             StatsCommand::RecordLike { path, responder } => {
-                let entry = stats.entry(path).or_default();
-                entry.likes += 1;
-                let updated = entry.clone();
-                if let Err(e) = write_video_stats(&base_dir, &stats).await {
-                    log::error!("Failed to persist stats: {e}");
-                }
-                let _ = responder.send(updated);
+                let prev = stats.get(&path).cloned();
+                let updated = {
+                    let entry = stats.entry(path.clone()).or_default();
+                    entry.likes += 1;
+                    entry.clone()
+                };
+
+                let result = match write_video_stats(&base_dir, &stats).await {
+                    Ok(()) => Ok(updated),
+                    Err(e) => {
+                        log::error!("Failed to persist stats: {e}");
+                        restore_entry(&mut stats, path, prev);
+                        Err(e)
+                    }
+                };
+                let _ = responder.send(result);
             }
             StatsCommand::RecordUnlike { path, responder } => {
-                let entry = stats.entry(path).or_default();
-                entry.likes = entry.likes.saturating_sub(1);
-                let updated = entry.clone();
-                if let Err(e) = write_video_stats(&base_dir, &stats).await {
-                    log::error!("Failed to persist stats: {e}");
-                }
-                let _ = responder.send(updated);
+                let result = if let Some(prev) = stats.get(&path).cloned() {
+                    if prev.likes == 0 {
+                        Ok(prev)
+                    } else {
+                        let updated = {
+                            let entry = stats.get_mut(&path).unwrap();
+                            entry.likes = entry.likes.saturating_sub(1);
+                            entry.clone()
+                        };
+
+                        match write_video_stats(&base_dir, &stats).await {
+                            Ok(()) => Ok(updated),
+                            Err(e) => {
+                                log::error!("Failed to persist stats: {e}");
+                                restore_entry(&mut stats, path, Some(prev));
+                                Err(e)
+                            }
+                        }
+                    }
+                } else {
+                    Ok(VideoUserStats::default())
+                };
+                let _ = responder.send(result);
             }
             StatsCommand::GetStats { responder } => {
                 let _ = responder.send(stats.clone());
@@ -180,6 +228,23 @@ async fn write_video_stats(base_dir: &Path, stats: &VideoStatsMap) -> Result<(),
     utils::write_json_file(&stats_file_path(base_dir), stats).await
 }
 
+async fn validate_video_path(
+    video_share_path: &Path,
+    raw_path: &str,
+) -> Result<String, HttpResponse> {
+    let (relative, _) = utils::resolve_existing_video_path(video_share_path, raw_path)
+        .await
+        .map_err(|e| e.error_response())?;
+
+    let normalized_rel = relative
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/");
+
+    Ok(normalized_rel)
+}
+
 #[derive(Deserialize)]
 pub struct VideoActionPayload {
     pub video_path: String,
@@ -188,51 +253,66 @@ pub struct VideoActionPayload {
 pub async fn get_stats(queue: web::Data<StatsQueue>) -> impl Responder {
     match queue.get_stats().await {
         Ok(stats) => HttpResponse::Ok().json(stats),
-        Err(e) => HttpResponse::InternalServerError().body(e),
+        Err(e) => {
+            log::error!("Failed to get video stats: {}", e);
+            HttpResponse::InternalServerError().body("Failed to load video stats")
+        }
     }
 }
 
 pub async fn record_view(
+    config: web::Data<AppConfig>,
     queue: web::Data<StatsQueue>,
     payload: web::Json<VideoActionPayload>,
 ) -> impl Responder {
-    let path = payload.video_path.trim().to_string();
-    if path.is_empty() {
-        return HttpResponse::BadRequest().body("Missing video path");
-    }
+    let path = match validate_video_path(&config.video_share_path, &payload.video_path).await {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
 
     match queue.record_view(path).await {
         Ok(entry) => HttpResponse::Ok().json(entry),
-        Err(e) => HttpResponse::InternalServerError().body(e),
+        Err(e) => {
+            log::error!("Failed to record view stats: {}", e);
+            HttpResponse::InternalServerError().body("Failed to persist video stats")
+        }
     }
 }
 
 pub async fn record_like(
+    config: web::Data<AppConfig>,
     queue: web::Data<StatsQueue>,
     payload: web::Json<VideoActionPayload>,
 ) -> impl Responder {
-    let path = payload.video_path.trim().to_string();
-    if path.is_empty() {
-        return HttpResponse::BadRequest().body("Missing video path");
-    }
+    let path = match validate_video_path(&config.video_share_path, &payload.video_path).await {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
 
     match queue.record_like(path).await {
         Ok(entry) => HttpResponse::Ok().json(entry),
-        Err(e) => HttpResponse::InternalServerError().body(e),
+        Err(e) => {
+            log::error!("Failed to record like stats: {}", e);
+            HttpResponse::InternalServerError().body("Failed to persist video stats")
+        }
     }
 }
 
 pub async fn record_unlike(
+    config: web::Data<AppConfig>,
     queue: web::Data<StatsQueue>,
     payload: web::Json<VideoActionPayload>,
 ) -> impl Responder {
-    let path = payload.video_path.trim().to_string();
-    if path.is_empty() {
-        return HttpResponse::BadRequest().body("Missing video path");
-    }
+    let path = match validate_video_path(&config.video_share_path, &payload.video_path).await {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
 
     match queue.record_unlike(path).await {
         Ok(entry) => HttpResponse::Ok().json(entry),
-        Err(e) => HttpResponse::InternalServerError().body(e),
+        Err(e) => {
+            log::error!("Failed to record unlike stats: {}", e);
+            HttpResponse::InternalServerError().body("Failed to persist video stats")
+        }
     }
 }

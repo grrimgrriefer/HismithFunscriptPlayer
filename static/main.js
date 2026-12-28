@@ -11,17 +11,66 @@ import {
     openCalibrationOverlay
 } from './settings_menu.js';
 import { initActiveProfile } from './calibration.js';
+import { STORE_EVENTS } from './player_store.js';
+import { playVideo, showFolderStartOverlay } from './video_player.js';
+import { likeCurrentVideo } from './video_stats_tracker.js';
 
 let currentTreeData = null;
+
+function bindStoreEvents() {
+    window.addEventListener(STORE_EVENTS.VIDEO_SELECTED, (e) => {
+        const { videoUrl, funscriptUrl, relativePath, autoplay } =
+            e.detail || {};
+        if (videoUrl && funscriptUrl && relativePath) {
+            playVideo(videoUrl, funscriptUrl, relativePath, Boolean(autoplay));
+        }
+    });
+
+    window.addEventListener(STORE_EVENTS.FOLDER_OPENED, (e) => {
+        const { folderPath } = e.detail || {};
+        if (folderPath !== undefined) {
+            showFolderStartOverlay(folderPath);
+        }
+    });
+
+    window.addEventListener(STORE_EVENTS.SETTINGS_BUTTON_VISIBILITY, (e) => {
+        const settingsBtn = document.getElementById('settings-button');
+        if (!settingsBtn) return;
+        settingsBtn.style.display = e.detail?.visible ? 'block' : 'none';
+    });
+
+    window.addEventListener(STORE_EVENTS.LIKE_BUTTON_STATE, (e) => {
+        const likeBtn = document.getElementById('like-button');
+        if (!likeBtn) return;
+
+        const { visible, likes, disabled, title } = e.detail || {};
+        likeBtn.style.display = visible ? 'block' : 'none';
+        if (likes !== undefined) {
+            likeBtn.textContent = `❤️ ${likes}`;
+        }
+        if (disabled !== undefined) {
+            likeBtn.disabled = Boolean(disabled);
+        }
+        if (title !== undefined) {
+            likeBtn.title = title;
+        }
+    });
+}
 
 function initializeUI() {
     createSettingsMenu();
 
     const settingsBtn = document.getElementById('settings-button');
-    settingsBtn.onclick = toggleSettingsMenu;
-    settingsBtn.style.right = '10px';
-    settingsBtn.style.display = 'block';
-    settingsBtn.classList.add('player-button', 'btn');
+    if (settingsBtn) {
+        settingsBtn.onclick = toggleSettingsMenu;
+    }
+
+    const likeBtn = document.getElementById('like-button');
+    if (likeBtn) {
+        likeBtn.onclick = likeCurrentVideo;
+    }
+
+    bindStoreEvents();
 
     document.getElementById('toggle-directory').onclick = async () => {
         const dirContainer = document.getElementById('directory-container');
@@ -82,7 +131,6 @@ async function main() {
 
         const payload = await response.json();
         currentTreeData = payload.tree || payload;
-        const funscriptMap = payload.funscripts || {};
 
         renderCacheError(payload, treeContainer);
 
@@ -107,7 +155,7 @@ async function main() {
     } catch (error) {
         console.error(error);
         treeContainer.innerHTML =
-            '<p style="color: red; padding: 10px;">Error loading directory.</p>';
+            '<p class="directory-error">Error loading directory.</p>';
     }
 }
 

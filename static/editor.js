@@ -5,8 +5,7 @@ import {
     toFunscriptUrl,
     intensityToColor,
     volatilityToColor,
-    formatDuration,
-    isTextInput
+    formatDuration
 } from './utils.js';
 import { showTemporaryOverlayMessage } from './utils_ui.js';
 
@@ -14,6 +13,8 @@ import { showTemporaryOverlayMessage } from './utils_ui.js';
 
 const VIEW_WINDOW_MS = 10000;
 const CLICK_RADIUS_MS = 100;
+const MAX_UNDO_HISTORY = 200;
+const VARIANT_NAME_REGEX = /^[a-zA-Z0-9_-]+$/;
 
 // ── DOM Elements ───────────────────────────────────────────────────────
 
@@ -34,14 +35,23 @@ const state = {
     baseTapsMs: [],
     variant: [],
     currentVariant: '',
+    diskVariants: [],
+    draftVariants: new Set(),
+    isCreatingVariant: false,
     selected: new Set(),
+    undoStack: [],
+    isDirty: false,
     videoPath: '',
     raf: null,
     dragging: false,
     selecting: false,
     selectionStartX: 0,
     selectionEndX: 0,
-    dragOffsetMs: 0,
+    dragStartMouseMs: 0,
+    dragSnapshotEditing: [],
+    dragSelectedTaps: [],
+    dragUnselectedTaps: [],
+    dragHasMoved: false,
     calcDebounceTimer: null,
     baseActions: [],
     editingActions: [],
@@ -51,9 +61,14 @@ const state = {
 // ── Utilities ──────────────────────────────────────────────────────────
 
 const isEditingVariant = () =>
-    state.currentVariant &&
-    state.currentVariant !== '' &&
-    state.currentVariant !== 'original';
+    Boolean(
+        state.currentVariant &&
+        state.currentVariant !== '' &&
+        state.currentVariant !== 'original'
+    );
+
+const getActiveVariantKey = () =>
+    isEditingVariant() ? state.currentVariant : 'original';
 
 const getEditingArray = () =>
     isEditingVariant() ? state.variant : state.baseTapsMs;
@@ -64,6 +79,28 @@ const setEditingArray = (arr) => {
 };
 
 const dedupeAndSort = (arr) => Array.from(new Set(arr)).sort((a, b) => a - b);
+
+function arraysEqual(a, b) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+        if (a[i] !== b[i]) return false;
+    }
+    return true;
+}
+
+function isTypingTarget(target) {
+    if (!target) return false;
+    if (target.isContentEditable) return true;
+    const tag = target.tagName?.toUpperCase() ?? '';
+    if (tag === 'TEXTAREA' || tag === 'SELECT') return true;
+    if (tag === 'INPUT') {
+        const type = (target.type || 'text').toLowerCase();
+        return !['radio', 'checkbox', 'button', 'submit', 'reset'].includes(
+            type
+        );
+    }
+    return false;
+}
 
 async function fetchJson(url) {
     try {
@@ -97,21 +134,355 @@ function pxToMs(px) {
     return Math.round((px / canvas.width) * VIEW_WINDOW_MS + getViewStartMs());
 }
 
+function getCanvasLocalX(mouseEvent) {
+    const rect = canvas.getBoundingClientRect();
+    if (!rect.width) return 0;
+    return ((mouseEvent.clientX - rect.left) / rect.width) * canvas.width;
+}
+
+function syncVariantQueryParam(variant) {
+    const url = new URL(window.location.href);
+    if (variant && variant !== 'original') {
+        url.searchParams.set('variant', variant);
+    } else {
+        url.searchParams.delete('variant');
+    }
+    window.history.replaceState({}, '', url.toString());
+}
+
+function hslWithAlpha(hsl, alpha) {
+    return hsl.replace('hsl', 'hsla').replace(')', `, ${alpha})`);
+}
+
+// ── Undo History ───────────────────────────────────────────────────────
+
+function updateUndoButton() {
+    if (undoBtn) {
+        undoBtn.disabled = state.undoStack.length === 0;
+    }
+}
+
+function pushUndoSnapshot(snapshot) {
+    state.undoStack.push([...snapshot]);
+    if (state.undoStack.length > MAX_UNDO_HISTORY) {
+        state.undoStack.shift();
+    }
+    state.isDirty = true;
+    updateUndoButton();
+}
+
+function clearUndoHistory() {
+    state.undoStack = [];
+    state.isDirty = false;
+    updateUndoButton();
+}
+
+// ── Variant Radio UI ───────────────────────────────────────────────────
+
+function ensureVariantStyles() {
+    if (document.getElementById('editor-variant-styles')) return;
+
+    const style = document.createElement('style');
+    style.id = 'editor-variant-styles';
+    style.textContent = `
+        .variant-selector {
+            display: inline-flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 6px;
+        }
+        .variant-radio-pill {
+            display: inline-flex;
+            align-items: center;
+            gap: 5px;
+            padding: 4px 10px;
+            border-radius: 6px;
+            border: 1px solid #444;
+            background: #252525;
+            color: #dcdcdc;
+            font-size: 0.9rem;
+            cursor: pointer;
+            user-select: none;
+            transition: border-color 0.15s, background-color 0.15s;
+        }
+        .variant-radio-pill:hover {
+            border-color: #666;
+            background: #2e2e2e;
+        }
+        .variant-radio-pill.active {
+            border-color: #4caf50;
+            background: rgba(76, 175, 80, 0.16);
+            color: #fff;
+            font-weight: 600;
+        }
+        .variant-radio-pill input[type="radio"] {
+            margin: 0;
+            accent-color: #4caf50;
+            cursor: pointer;
+        }
+        .variant-badge {
+            font-size: 0.72rem;
+            opacity: 0.7;
+            font-weight: normal;
+        }
+        .variant-new-btn {
+            padding: 4px 10px;
+            border-radius: 6px;
+            border: 1px dashed #666;
+            background: transparent;
+            color: #ccc;
+            font-size: 0.85rem;
+            cursor: pointer;
+        }
+        .variant-new-btn:hover {
+            border-color: #ffd54f;
+            color: #ffd54f;
+        }
+        .variant-new-form {
+            display: inline-flex;
+            align-items: center;
+            gap: 4px;
+        }
+        .variant-new-input {
+            width: 130px;
+            padding: 4px 8px;
+            border-radius: 4px;
+            border: 1px solid #666;
+            background: #1a1a1a;
+            color: #fff;
+            font-size: 0.85rem;
+        }
+        .variant-new-action-btn {
+            padding: 4px 8px;
+            border-radius: 4px;
+            border: 1px solid #555;
+            background: #333;
+            color: #fff;
+            font-size: 0.8rem;
+            cursor: pointer;
+        }
+        .variant-new-action-btn.primary {
+            border-color: #4caf50;
+            background: #2e7d32;
+        }
+    `;
+    document.head.appendChild(style);
+}
+
+function getOrCreateVariantContainer() {
+    let container = document.getElementById('variant-selector');
+    if (container) return container;
+
+    ensureVariantStyles();
+    container = document.createElement('div');
+    container.id = 'variant-selector';
+    container.className = 'variant-selector';
+
+    if (variantList) {
+        variantList.remove();
+    }
+
+    if (variantInput) {
+        variantInput.removeAttribute('list');
+        variantInput.setAttribute('autocomplete', 'off');
+        variantInput.style.display = 'none';
+        variantInput.insertAdjacentElement('afterend', container);
+    } else if (counter) {
+        counter.insertAdjacentElement('beforebegin', container);
+    }
+
+    return container;
+}
+
+function getOrderedVariants() {
+    const others = new Set();
+    for (const v of state.diskVariants) {
+        if (v && v !== 'original') others.add(v);
+    }
+    for (const v of state.draftVariants) {
+        if (v && v !== 'original') others.add(v);
+    }
+    return [
+        'original',
+        ...Array.from(others).sort((a, b) => a.localeCompare(b))
+    ];
+}
+
+async function switchVariant(targetVariant) {
+    const normalized =
+        targetVariant === 'original' || !targetVariant ? '' : targetVariant;
+    const currentKey = getActiveVariantKey();
+    const nextKey = normalized || 'original';
+
+    if (nextKey === currentKey) return;
+
+    if (state.isDirty) {
+        const proceed = window.confirm(
+            'You have unsaved changes. Discard them and switch variant?'
+        );
+        if (!proceed) {
+            renderVariantSelector();
+            return;
+        }
+    }
+
+    // Remove abandoned empty draft variants when switching away
+    if (
+        isEditingVariant() &&
+        !state.diskVariants.includes(state.currentVariant)
+    ) {
+        state.draftVariants.delete(state.currentVariant);
+    }
+
+    state.currentVariant = normalized;
+    if (variantInput) {
+        variantInput.value = normalized;
+    }
+
+    clearUndoHistory();
+    syncVariantQueryParam(normalized);
+    await loadFunscript();
+}
+
+function renderVariantSelector() {
+    const container = getOrCreateVariantContainer();
+    container.replaceChildren();
+
+    const activeKey = getActiveVariantKey();
+    const variants = getOrderedVariants();
+
+    for (const v of variants) {
+        const label = document.createElement('label');
+        label.className = `variant-radio-pill${v === activeKey ? ' active' : ''}`;
+
+        const radio = document.createElement('input');
+        radio.type = 'radio';
+        radio.name = 'funscript-variant-radio';
+        radio.value = v;
+        radio.checked = v === activeKey;
+        radio.addEventListener('change', () => {
+            radio.blur();
+            switchVariant(v);
+        });
+
+        const textSpan = document.createElement('span');
+        textSpan.textContent = v;
+
+        label.appendChild(radio);
+        label.appendChild(textSpan);
+
+        const existsOnDisk = state.diskVariants.includes(v);
+        if (!existsOnDisk) {
+            const badge = document.createElement('span');
+            badge.className = 'variant-badge';
+            badge.textContent = v === 'original' ? '(new)' : '(unsaved)';
+            label.appendChild(badge);
+        }
+
+        container.appendChild(label);
+    }
+
+    if (state.isCreatingVariant) {
+        const form = document.createElement('div');
+        form.className = 'variant-new-form';
+
+        const input = document.createElement('input');
+        input.type = 'text';
+        input.className = 'variant-new-input';
+        input.name = `new-variant-${Date.now()}`;
+        input.placeholder = 'e.g. hard, chill';
+        input.setAttribute('autocomplete', 'off');
+        input.setAttribute('autocorrect', 'off');
+        input.setAttribute('autocapitalize', 'off');
+        input.setAttribute('spellcheck', 'false');
+
+        const confirmCreate = async () => {
+            const name = input.value.trim();
+            if (!name) {
+                state.isCreatingVariant = false;
+                renderVariantSelector();
+                return;
+            }
+            if (name !== 'original' && !VARIANT_NAME_REGEX.test(name)) {
+                showTemporaryOverlayMessage(
+                    "Invalid variant name. Use letters, numbers, '_' or '-'."
+                );
+                input.focus();
+                return;
+            }
+
+            if (name !== 'original' && !state.diskVariants.includes(name)) {
+                state.draftVariants.add(name);
+            }
+            state.isCreatingVariant = false;
+            await switchVariant(name);
+        };
+
+        const createBtn = document.createElement('button');
+        createBtn.type = 'button';
+        createBtn.className = 'variant-new-action-btn primary';
+        createBtn.textContent = 'Create';
+        createBtn.addEventListener('click', confirmCreate);
+
+        const cancelBtn = document.createElement('button');
+        cancelBtn.type = 'button';
+        cancelBtn.className = 'variant-new-action-btn';
+        cancelBtn.textContent = 'Cancel';
+        cancelBtn.addEventListener('click', () => {
+            state.isCreatingVariant = false;
+            renderVariantSelector();
+        });
+
+        input.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') {
+                e.preventDefault();
+                confirmCreate();
+            } else if (e.key === 'Escape') {
+                e.preventDefault();
+                state.isCreatingVariant = false;
+                renderVariantSelector();
+            }
+        });
+
+        form.appendChild(input);
+        form.appendChild(createBtn);
+        form.appendChild(cancelBtn);
+        container.appendChild(form);
+
+        requestAnimationFrame(() => input.focus());
+    } else {
+        const newBtn = document.createElement('button');
+        newBtn.type = 'button';
+        newBtn.className = 'variant-new-btn';
+        newBtn.textContent = '+ New';
+        newBtn.title = 'Create a new funscript variant for this video';
+        newBtn.addEventListener('click', () => {
+            newBtn.blur();
+            state.isCreatingVariant = true;
+            renderVariantSelector();
+        });
+        container.appendChild(newBtn);
+    }
+}
+
 // ── Data Loading ───────────────────────────────────────────────────────
 
 async function loadFunscript() {
-    state.currentVariant = variantInput?.value.trim() ?? '';
     const baseUrl = toFunscriptUrl(state.videoPath);
 
     const listData = await fetchJson(`${baseUrl}?list=1`);
-    if (listData?.variants && variantList) {
-        variantList.innerHTML = '';
-        for (const v of listData.variants) {
-            const opt = document.createElement('option');
-            opt.value = v;
-            variantList.appendChild(opt);
-        }
+    state.diskVariants = Array.isArray(listData?.variants)
+        ? listData.variants
+        : [];
+
+    if (
+        isEditingVariant() &&
+        state.diskVariants.includes(state.currentVariant)
+    ) {
+        state.draftVariants.delete(state.currentVariant);
     }
+
+    renderVariantSelector();
 
     const baseData = await fetchJson(baseUrl);
     state.baseTapsMs = (extractActionsFromResponse(baseData, 'original') || [])
@@ -124,15 +495,17 @@ async function loadFunscript() {
 
     state.variant = [];
     if (isEditingVariant()) {
-        const vdata = await fetchJson(
-            `${baseUrl}?variant=${encodeURIComponent(state.currentVariant)}`
-        );
-        state.variant = (
-            extractActionsFromResponse(vdata, state.currentVariant) || []
-        )
-            .filter((a) => a.pos === 100)
-            .map((a) => a.at)
-            .sort((a, b) => a - b);
+        if (state.diskVariants.includes(state.currentVariant)) {
+            const vdata = await fetchJson(
+                `${baseUrl}?variant=${encodeURIComponent(state.currentVariant)}`
+            );
+            state.variant = (
+                extractActionsFromResponse(vdata, state.currentVariant) || []
+            )
+                .filter((a) => a.pos === 100)
+                .map((a) => a.at)
+                .sort((a, b) => a - b);
+        }
 
         const variantStats = await fetchDraftIntensity(state.variant);
         applyIntensityStats(variantStats);
@@ -141,6 +514,7 @@ async function loadFunscript() {
     }
 
     state.selected.clear();
+    clearUndoHistory();
     updateCounter(false);
     draw();
 }
@@ -217,6 +591,9 @@ function updateCounter(triggerFetch = true) {
 function handleTap() {
     const now = Math.round(video.currentTime * 1000);
     const editing = getEditingArray();
+    if (editing.includes(now)) return;
+
+    pushUndoSnapshot(editing);
     editing.push(now);
     setEditingArray(dedupeAndSort(editing));
     updateCounter();
@@ -224,27 +601,38 @@ function handleTap() {
 }
 
 function handleUndo() {
-    const editing = getEditingArray();
-    if (editing.length === 0) return;
-    editing.pop();
-    setEditingArray(dedupeAndSort(editing));
+    if (state.undoStack.length === 0) return;
+
+    const previous = state.undoStack.pop();
+    setEditingArray(previous);
+
+    const restoredSet = new Set(previous);
+    state.selected = new Set(
+        Array.from(state.selected).filter((t) => restoredSet.has(t))
+    );
+    state.isDirty = state.undoStack.length > 0;
+
+    updateUndoButton();
     updateCounter();
     draw();
 }
 
 function handleDeleteSelected() {
     if (state.selected.size === 0) return;
+
     const editing = getEditingArray();
-    setEditingArray(
-        dedupeAndSort(editing.filter((t) => !state.selected.has(t)))
-    );
+    const filtered = editing.filter((t) => !state.selected.has(t));
+    if (filtered.length === editing.length) return;
+
+    pushUndoSnapshot(editing);
+    setEditingArray(dedupeAndSort(filtered));
     state.selected.clear();
     updateCounter();
     draw();
 }
 
 async function handleSave() {
-    const taps = getEditingArray();
+    const taps = dedupeAndSort(getEditingArray());
     if (taps.length < 1) {
         showTemporaryOverlayMessage('Not enough taps to create a funscript.');
         return;
@@ -254,19 +642,25 @@ async function handleSave() {
     saveBtn.textContent = 'Saving...';
 
     try {
-        const variantVal = variantInput?.value.trim() ?? '';
+        const variantVal = isEditingVariant() ? state.currentVariant : null;
         const res = await fetch('/api/funscripts', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
                 video_path: state.videoPath,
                 taps,
-                variant: variantVal || null
+                variant: variantVal
             })
         });
         if (!res.ok) throw new Error(`Failed to save: ${await res.text()}`);
+
+        if (variantVal) {
+            state.draftVariants.delete(variantVal);
+        }
+        syncVariantQueryParam(variantVal);
+        clearUndoHistory();
+        await loadFunscript();
         showTemporaryOverlayMessage('Funscript saved successfully!');
-        window.location.reload();
     } catch (err) {
         console.error(err);
         alert(err.message);
@@ -277,6 +671,65 @@ async function handleSave() {
 }
 
 // ── Volatility heatmap──────────────────────────────────────────────────
+
+function createSectionListItem(sec, idx) {
+    const avgColor = intensityToColor(sec.mean_intensity);
+    const peakColor = intensityToColor(sec.peak_intensity);
+
+    const item = document.createElement('div');
+    item.className = 'section-item';
+    item.style.borderLeftColor = avgColor;
+
+    const idxSpan = document.createElement('span');
+    idxSpan.className = 'section-idx';
+    idxSpan.textContent = `#${idx + 1}`;
+
+    const timingDiv = document.createElement('div');
+    timingDiv.className = 'section-timing';
+
+    const rangeSpan = document.createElement('span');
+    rangeSpan.className = 'section-range';
+    rangeSpan.textContent = `${formatDuration(sec.start)} – ${formatDuration(sec.end)}`;
+
+    const durSpan = document.createElement('span');
+    durSpan.className = 'section-dur';
+    durSpan.textContent = `(${sec.duration.toFixed(1)}s)`;
+
+    timingDiv.append(rangeSpan, durSpan);
+
+    const avgBadge = document.createElement('span');
+    avgBadge.className = 'section-avg-badge';
+    avgBadge.style.backgroundColor = hslWithAlpha(avgColor, 0.18);
+    avgBadge.style.borderColor = hslWithAlpha(avgColor, 0.6);
+    avgBadge.style.color = avgColor;
+    avgBadge.textContent = `🌡️ ${Math.round(sec.mean_intensity)}`;
+
+    const peakBtn = document.createElement('button');
+    peakBtn.type = 'button';
+    peakBtn.className = 'section-peak-btn';
+    peakBtn.style.backgroundColor = hslWithAlpha(peakColor, 0.22);
+    peakBtn.style.borderColor = hslWithAlpha(peakColor, 0.75);
+    peakBtn.style.color = peakColor;
+    peakBtn.title = 'Click to jump to Peak on timeline';
+    peakBtn.textContent = `🔺 ${Math.round(sec.peak_intensity)}`;
+
+    peakBtn.onclick = (e) => {
+        e.stopPropagation();
+        const peakPair = getSectionPeakTaps(sec, getEditingArray());
+        if (peakPair) {
+            video.currentTime = (peakPair.t1 + peakPair.t2) / 2000;
+            draw();
+        }
+    };
+
+    item.append(idxSpan, timingDiv, avgBadge, peakBtn);
+    item.onclick = () => {
+        video.currentTime = sec.start;
+        draw();
+    };
+
+    return item;
+}
 
 function updateActiveSectionHighlight(currentTimeSec) {
     if (!state.pendingVolatilityData?.sections) return;
@@ -308,12 +761,31 @@ function updateActiveSectionHighlight(currentTimeSec) {
     if (activeTextEl) {
         if (activeIdx >= 0) {
             const sec = sections[activeIdx];
-            activeTextEl.innerHTML =
-                `<strong style="color:var(--accent-yellow)">#${activeIdx + 1}</strong> ` +
-                `(${formatDuration(sec.start)}–${formatDuration(sec.end)}, ` +
-                `Duration: <strong>${sec.duration.toFixed(1)}s</strong>, ` +
-                `🌡️ Avg: <strong>${Math.round(sec.mean_intensity)}</strong>, ` +
-                `🔺 Peak: <strong>${Math.round(sec.peak_intensity)}</strong>)`;
+            const idxEl = document.createElement('strong');
+            idxEl.style.color = 'var(--accent-yellow)';
+            idxEl.textContent = `#${activeIdx + 1}`;
+
+            const durEl = document.createElement('strong');
+            durEl.textContent = `${sec.duration.toFixed(1)}s`;
+
+            const avgEl = document.createElement('strong');
+            avgEl.textContent = String(Math.round(sec.mean_intensity));
+
+            const peakEl = document.createElement('strong');
+            peakEl.textContent = String(Math.round(sec.peak_intensity));
+
+            activeTextEl.replaceChildren(
+                idxEl,
+                document.createTextNode(
+                    ` (${formatDuration(sec.start)}–${formatDuration(sec.end)}, Duration: `
+                ),
+                durEl,
+                document.createTextNode(', 🌡️ Avg: '),
+                avgEl,
+                document.createTextNode(', 🔺 Peak: '),
+                peakEl,
+                document.createTextNode(')')
+            );
         } else {
             activeTextEl.textContent = '—';
         }
@@ -345,13 +817,19 @@ function applyVolatilityUI() {
         sectionsCountEl.textContent = sections ? sections.length : 0;
     }
 
-    if (heatmapEl) heatmapEl.innerHTML = '';
-    if (sectionsListEl) sectionsListEl.innerHTML = '';
+    if (heatmapEl) heatmapEl.replaceChildren();
+    if (sectionsListEl) sectionsListEl.replaceChildren();
 
-    if (!sections || sections.length === 0) return;
+    if (!sections || sections.length === 0) {
+        updateActiveSectionHighlight(video.currentTime);
+        return;
+    }
 
     const totalDuration = sections.reduce((acc, s) => acc + s.duration, 0);
-    if (totalDuration <= 0) return;
+    if (totalDuration <= 0) {
+        updateActiveSectionHighlight(video.currentTime);
+        return;
+    }
 
     sections.forEach((sec, idx) => {
         const div = document.createElement('div');
@@ -368,49 +846,8 @@ function applyVolatilityUI() {
         };
 
         if (heatmapEl) heatmapEl.appendChild(div);
-
         if (sectionsListEl) {
-            const avgColor = intensityToColor(sec.mean_intensity);
-            const peakColor = intensityToColor(sec.peak_intensity);
-
-            const toAlpha = (hsl, a) =>
-                hsl.replace('hsl', 'hsla').replace(')', `, ${a})`);
-
-            const item = document.createElement('div');
-            item.className = 'section-item';
-            item.style.borderLeftColor = avgColor;
-            item.innerHTML = `
-                <span class="section-idx">#${idx + 1}</span>
-                <div class="section-timing">
-                    <span class="section-range">${formatDuration(sec.start)} – ${formatDuration(sec.end)}</span>
-                    <span class="section-dur">(${sec.duration.toFixed(1)}s)</span>
-                </div>
-                <span class="section-avg-badge" style="background-color: ${toAlpha(avgColor, 0.18)}; border-color: ${toAlpha(avgColor, 0.6)}; color: ${avgColor};">
-                    🌡️ ${Math.round(sec.mean_intensity)}
-                </span>
-                <button type="button" class="section-peak-btn" style="background-color: ${toAlpha(peakColor, 0.22)}; border-color: ${toAlpha(peakColor, 0.75)}; color: ${peakColor};" title="Click to jump to Peak on timeline">
-                    🔺 ${Math.round(sec.peak_intensity)}
-                </button>
-            `;
-
-            item.onclick = () => {
-                video.currentTime = sec.start;
-                draw();
-            };
-
-            const peakBtn = item.querySelector('.section-peak-btn');
-            if (peakBtn) {
-                peakBtn.onclick = (e) => {
-                    e.stopPropagation();
-                    const peakPair = getSectionPeakTaps(sec, getEditingArray());
-                    if (peakPair) {
-                        video.currentTime = (peakPair.t1 + peakPair.t2) / 2000;
-                        draw();
-                    }
-                };
-            }
-
-            sectionsListEl.appendChild(item);
+            sectionsListEl.appendChild(createSectionListItem(sec, idx));
         }
     });
 
@@ -438,8 +875,6 @@ function getSectionPeakTaps(section, taps) {
         const interval = t2 - t1;
         if (interval <= 0) continue;
 
-        // Pair belongs to this section if its midpoint is within bounds
-        // or both taps fall inside the section range
         const mid = (t1 + t2) / 2;
         const inside =
             (mid >= secStartMs && mid <= secEndMs) ||
@@ -456,7 +891,6 @@ function getSectionPeakTaps(section, taps) {
         }
     }
 
-    // Fallback if no pair midpoint fell strictly inside
     if (!bestPair) {
         for (let i = 0; i < taps.length; i++) {
             if (taps[i] >= secStartMs && taps[i] <= secEndMs) {
@@ -514,7 +948,6 @@ function drawSectionPeakIndicators() {
         const x1 = msToPx(peak.t1);
         const x2 = msToPx(peak.t2);
 
-        // Skip if outside canvas viewport
         if (Math.max(x1, x2) < -80 || Math.min(x1, x2) > canvas.width + 80)
             return;
 
@@ -522,7 +955,6 @@ function drawSectionPeakIndicators() {
 
         ctx.save();
 
-        // 1. Faint vertical column over the peak stroke
         ctx.fillStyle = 'rgba(0, 229, 255, 0.07)';
         ctx.fillRect(
             x1,
@@ -531,7 +963,6 @@ function drawSectionPeakIndicators() {
             canvas.height - yDot + 14
         );
 
-        // 2. Caliper bracket line connecting the two dots
         ctx.strokeStyle = '#00e5ff';
         ctx.lineWidth = 1.75;
         ctx.beginPath();
@@ -541,7 +972,6 @@ function drawSectionPeakIndicators() {
         ctx.lineTo(x2, yDot - 3);
         ctx.stroke();
 
-        // 3. Peak Pill Badge
         const peakVal = Math.round(sec.peak_intensity || 0);
         const label = peakVal > 0 ? `▲ PEAK ${peakVal}` : '▲ PEAK';
         ctx.font = 'bold 9px sans-serif';
@@ -568,7 +998,6 @@ function drawSectionPeakIndicators() {
         ctx.textBaseline = 'middle';
         ctx.fillText(label, xMid, badgeY + badgeH / 2);
 
-        // 4. Outer glowing halo rings around each dot
         ctx.strokeStyle = '#00e5ff';
         ctx.lineWidth = 2;
         ctx.shadowColor = '#00e5ff';
@@ -639,14 +1068,12 @@ function drawSectionsOnCanvas() {
 
         if (width <= 0) return;
 
-        // Section background tint
         ctx.save();
         ctx.fillStyle = intensityToColor(sec.mean_intensity);
         ctx.globalAlpha = 0.12;
         ctx.fillRect(xStart, 0, width, canvas.height);
         ctx.restore();
 
-        // Section start line
         const lineX = msToPx(secStartMs);
         if (lineX >= 0 && lineX <= canvas.width) {
             ctx.save();
@@ -660,7 +1087,6 @@ function drawSectionsOnCanvas() {
             ctx.restore();
         }
 
-        // Section label tag at the top of the canvas
         const labelX = Math.max(lineX + 4, xStart + 4);
         if (labelX < xEnd - 20) {
             ctx.save();
@@ -680,7 +1106,6 @@ function draw() {
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     const currentTimeMs = video.currentTime * 1000;
 
-    // Draw Section Background Tints & Boundaries on the Canvas
     drawSectionsOnCanvas();
 
     if (isEditingVariant() && state.baseActions && state.baseActions.length > 0)
@@ -688,7 +1113,6 @@ function draw() {
     if (state.editingActions && state.editingActions.length > 0)
         drawWave(state.editingActions, '#4CAF50');
 
-    // Draw the peak caliper brackets and halo indicators
     drawSectionPeakIndicators();
 
     if (isEditingVariant()) {
@@ -717,7 +1141,6 @@ function draw() {
         );
     }
 
-    // Synchronize active section highlights on minimap & UI
     updateActiveSectionHighlight(video.currentTime);
 }
 
@@ -741,62 +1164,104 @@ function stopRaf() {
 
 function findPointAt(px) {
     const clickMs = pxToMs(px);
+    let closest = null;
+    let closestDist = CLICK_RADIUS_MS;
+
     for (const t of getEditingArray()) {
-        if (Math.abs(t - clickMs) < CLICK_RADIUS_MS) return t;
+        const dist = Math.abs(t - clickMs);
+        if (dist < closestDist) {
+            closestDist = dist;
+            closest = t;
+        }
     }
-    return null;
+    return closest;
 }
 
 function setupCanvasEvents() {
     canvas.addEventListener('mousedown', (e) => {
-        const hit = findPointAt(e.offsetX);
+        const localX = getCanvasLocalX(e);
+        const hit = findPointAt(localX);
 
         if (hit !== null) {
-            state.dragging = true;
-            state.dragOffsetMs = pxToMs(e.offsetX) - hit;
             if (!state.selected.has(hit)) {
                 if (!e.ctrlKey && !e.metaKey) state.selected.clear();
                 state.selected.add(hit);
             }
+
+            const editing = getEditingArray();
+            state.dragging = true;
+            state.dragHasMoved = false;
+            state.dragStartMouseMs = pxToMs(localX);
+            state.dragSnapshotEditing = [...editing];
+            state.dragSelectedTaps = editing.filter((t) =>
+                state.selected.has(t)
+            );
+            state.dragUnselectedTaps = editing.filter(
+                (t) => !state.selected.has(t)
+            );
         } else {
             state.selecting = true;
             if (!e.ctrlKey && !e.metaKey) state.selected.clear();
-            state.selectionStartX = e.offsetX;
-            state.selectionEndX = e.offsetX;
+            state.selectionStartX = localX;
+            state.selectionEndX = localX;
         }
 
         draw();
     });
 
-    canvas.addEventListener('mousemove', (e) => {
-        if (state.dragging) {
-            const newTapTime = pxToMs(e.offsetX) - state.dragOffsetMs;
-            const selectedArray = Array.from(state.selected);
+    window.addEventListener('mousemove', (e) => {
+        if (!state.dragging && !state.selecting) return;
 
-            if (selectedArray.length > 0) {
-                const first = Math.min(...selectedArray);
-                const delta = newTapTime - first;
-                const editing = getEditingArray();
-                const moved = editing.map((t) =>
-                    state.selected.has(t)
-                        ? Math.max(0, Math.round(t + delta))
-                        : t
-                );
-                setEditingArray(dedupeAndSort(moved));
-                state.selected = new Set(
-                    selectedArray.map((t) => Math.max(0, Math.round(t + delta)))
-                );
+        const localX = getCanvasLocalX(e);
+
+        if (state.dragging) {
+            const delta = Math.round(pxToMs(localX) - state.dragStartMouseMs);
+            if (delta !== 0) {
+                state.dragHasMoved = true;
             }
+
+            const movedSelected = state.dragSelectedTaps.map((t) =>
+                Math.max(0, t + delta)
+            );
+            const combined = [
+                ...state.dragUnselectedTaps,
+                ...movedSelected
+            ].sort((a, b) => a - b);
+
+            setEditingArray(combined);
+            state.selected = new Set(movedSelected);
             updateCounter();
         } else if (state.selecting) {
-            state.selectionEndX = e.offsetX;
+            state.selectionEndX = localX;
         }
 
         draw();
     });
 
-    canvas.addEventListener('mouseup', () => {
-        if (state.selecting) {
+    window.addEventListener('mouseup', () => {
+        if (!state.dragging && !state.selecting) return;
+
+        if (state.dragging) {
+            const finalized = dedupeAndSort(getEditingArray());
+            setEditingArray(finalized);
+
+            const finalizedSet = new Set(finalized);
+            state.selected = new Set(
+                Array.from(state.selected).filter((t) => finalizedSet.has(t))
+            );
+
+            if (
+                state.dragHasMoved &&
+                !arraysEqual(state.dragSnapshotEditing, finalized)
+            ) {
+                pushUndoSnapshot(state.dragSnapshotEditing);
+            }
+
+            state.dragSnapshotEditing = [];
+            state.dragSelectedTaps = [];
+            state.dragUnselectedTaps = [];
+            state.dragHasMoved = false;
+        } else if (state.selecting) {
             const startMs = pxToMs(
                 Math.min(state.selectionStartX, state.selectionEndX)
             );
@@ -831,14 +1296,28 @@ function bind() {
     saveBtn.addEventListener('click', handleSave);
 
     document.addEventListener('keydown', (e) => {
-        if (isTextInput(e.target)) return;
+        if (isTypingTarget(e.target)) return;
 
-        if (e.code === 'Space') {
+        if (
+            (e.ctrlKey || e.metaKey) &&
+            !e.shiftKey &&
+            e.key.toLowerCase() === 'z'
+        ) {
+            e.preventDefault();
+            handleUndo();
+        } else if (e.code === 'Space') {
             e.preventDefault();
             handleTap();
         } else if (e.code === 'Delete' || e.code === 'Backspace') {
             e.preventDefault();
             handleDeleteSelected();
+        }
+    });
+
+    window.addEventListener('beforeunload', (e) => {
+        if (state.isDirty) {
+            e.preventDefault();
+            e.returnValue = '';
         }
     });
 
@@ -850,13 +1329,6 @@ function bind() {
     video.addEventListener('seeked', draw);
     window.addEventListener('resize', resizeCanvas);
 
-    if (variantInput) {
-        variantInput.addEventListener('change', loadFunscript);
-        variantInput.addEventListener('keyup', (e) => {
-            if (e.key === 'Enter') loadFunscript();
-        });
-    }
-
     setupCanvasEvents();
 }
 
@@ -867,23 +1339,20 @@ async function init() {
     state.videoPath = params.get('video');
 
     if (!state.videoPath) {
-        document.body.innerHTML = '<h1>Error: No video specified.</h1>';
+        const errTitle = document.createElement('h1');
+        errTitle.textContent = 'Error: No video specified.';
+        document.body.replaceChildren(errTitle);
         return;
     }
 
-    // Decode all URL percent-encoding to get the raw path
-    const decodedPath = decodeURIComponent(state.videoPath);
-
-    if (decodedPath.includes(' ') || state.videoPath.includes('%20')) {
-        showTemporaryOverlayMessage(
-            `WARNING: Video files with spaces in the path are not supported.\n\n` +
-                `[${decodedPath}]`,
-            8000
-        );
+    const urlVariant = (params.get('variant') || '').trim();
+    if (urlVariant && urlVariant !== 'original') {
+        state.currentVariant = urlVariant;
+        state.draftVariants.add(urlVariant);
     }
 
-    if (params.get('variant') && variantInput) {
-        variantInput.value = params.get('variant');
+    if (variantInput) {
+        variantInput.value = state.currentVariant;
     }
 
     video.src = toVideoUrl(state.videoPath);

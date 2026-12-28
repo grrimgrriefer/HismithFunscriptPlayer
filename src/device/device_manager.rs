@@ -6,41 +6,55 @@
 //! It coordinates scanning, connects compatible devices (oscillate/vibrate), and runs a
 //! small control loop that periodically sends the latest intensity values to connected devices.
 //!
-//! The module exposes a global singleton managed by a OnceCell and convenience async wrappers
-//! for setting current intensities from other parts of the application.
+//! Active WebSocket sessions acquire exclusive control while driving non-zero intensities
+//! and release control (resetting hardware to 0.0) upon explicit stop or disconnect.
 
 use atomic_float::AtomicF64;
 use buttplug_client::{
-    ButtplugClient, ButtplugClientDevice, ButtplugClientError, ButtplugClientEvent, 
+    ButtplugClient, ButtplugClientDevice, ButtplugClientError, ButtplugClientEvent,
     connector::ButtplugRemoteClientConnector,
+    device::ClientDeviceOutputCommand,
     serializer::ButtplugClientJSONSerializer,
-    device::ClientDeviceOutputCommand
 };
-use buttplug_transport_websocket_tungstenite::ButtplugWebsocketClientTransport;
 use buttplug_core::message::OutputType;
+use buttplug_transport_websocket_tungstenite::ButtplugWebsocketClientTransport;
 use futures::StreamExt;
 use log::{error, info, warn};
 use once_cell::sync::OnceCell;
-use std::{sync::{Arc, RwLock}, time::Duration};
-use tokio::sync::Mutex;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+use tokio::sync::{Mutex, Notify};
 
 static MANAGER: OnceCell<Arc<DeviceManager>> = OnceCell::new();
+static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
 const CONTROL_INTERVAL_MS: u64 = 100;
 const SCAN_INTERVAL_SECS: u64 = 5;
-const RECONNECT_DELAY_SECS: u64 = 5;
+const INITIAL_RECONNECT_DELAY_SECS: u64 = 2;
+const MAX_RECONNECT_DELAY_SECS: u64 = 60;
+const DEFAULT_MAX_INTENSITY_LIMIT: f64 = 0.6;
 
 struct DevicePair {
     oscillator: Option<ButtplugClientDevice>,
     vibrator: Option<ButtplugClientDevice>,
 }
 
+struct ControlState {
+    active_session: Option<u64>,
+    oscillate_intensity: f64,
+    vibrate_intensity: f64,
+}
+
 struct DeviceManager {
     devices: Arc<Mutex<DevicePair>>,
-    oscillate_intensity: AtomicF64,
-    vibrate_intensity: AtomicF64,
+    control_state: std::sync::Mutex<ControlState>,
     max_intensity_limit: AtomicF64,
-    active_calibration_points: RwLock<Vec<(f64, f64)>>, // [(bpm, intensity)]
+    stop_notify: Notify,
 }
 
 impl DeviceManager {
@@ -50,37 +64,45 @@ impl DeviceManager {
                 oscillator: None,
                 vibrator: None,
             })),
-            oscillate_intensity: AtomicF64::new(0.0),
-            vibrate_intensity: AtomicF64::new(0.0),
-            max_intensity_limit: AtomicF64::new(1.0),
-            active_calibration_points: RwLock::new(vec![(0.0, 0.0)]),
+            control_state: std::sync::Mutex::new(ControlState {
+                active_session: None,
+                oscillate_intensity: 0.0,
+                vibrate_intensity: 0.0,
+            }),
+            max_intensity_limit: AtomicF64::new(DEFAULT_MAX_INTENSITY_LIMIT),
+            stop_notify: Notify::new(),
         })
     }
 
     async fn send_commands(&self) {
+        let (raw_osc, raw_vib) = {
+            let state = self.control_state.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                state.oscillate_intensity.clamp(0.0, 1.0),
+                state.vibrate_intensity.clamp(0.0, 1.0),
+            )
+        };
+
         let devices = self.devices.lock().await;
 
-        let raw_osc = self
-            .oscillate_intensity
-            .load(std::sync::atomic::Ordering::Relaxed)
-            .clamp(0.0, 1.0);
-        let raw_vib = self
-            .vibrate_intensity
-            .load(std::sync::atomic::Ordering::Relaxed)
-            .clamp(0.0, 1.0);
-
-        let max_intensity_limit = self.max_intensity_limit.load(std::sync::atomic::Ordering::Relaxed);        
+        let max_intensity_limit = self.max_intensity_limit.load(Ordering::Relaxed);
         let final_osc = raw_osc.min(max_intensity_limit).clamp(0.0, 1.0);
         let final_vib = raw_vib;
 
         if let Some(ref dev) = devices.oscillator {
-            if let Err(e) = dev.run_output(&ClientDeviceOutputCommand::Oscillate(final_osc.into())).await {
+            if let Err(e) = dev
+                .run_output(&ClientDeviceOutputCommand::Oscillate(final_osc.into()))
+                .await
+            {
                 error!("Failed to send oscillate command: {}", e);
             }
         }
 
         if let Some(ref dev) = devices.vibrator {
-            if let Err(e) = dev.run_output(&ClientDeviceOutputCommand::Vibrate(final_vib.into())).await {
+            if let Err(e) = dev
+                .run_output(&ClientDeviceOutputCommand::Vibrate(final_vib.into()))
+                .await
+            {
                 error!("Failed to send vibrate command: {}", e);
             }
         }
@@ -132,54 +154,101 @@ impl DeviceManager {
         let devices = self.devices.lock().await;
         !Self::has_both(&devices)
     }
+
+    async fn clear_devices(&self) {
+        {
+            let mut state = self.control_state.lock().unwrap_or_else(|e| e.into_inner());
+            state.active_session = None;
+            state.oscillate_intensity = 0.0;
+            state.vibrate_intensity = 0.0;
+        }
+
+        let mut devices = self.devices.lock().await;
+        if devices.oscillator.take().is_some() {
+            info!("Cleared oscillator due to server disconnect");
+        }
+        if devices.vibrator.take().is_some() {
+            info!("Cleared vibrator due to server disconnect");
+        }
+    }
 }
 
 pub async fn initialize(server_url: &str) -> Result<(), ButtplugClientError> {
     let mgr = DeviceManager::new();
     MANAGER.set(mgr.clone()).ok();
 
-    let client = Arc::new(ButtplugClient::new("Video Player"));
     let server_url = server_url.to_string();
 
-    // Connect with retries
-    let c = client.clone();
+    // Connection, event, and scan lifecycle loop (auto-reconnects with exponential backoff)
+    let m = mgr.clone();
     tokio::spawn(async move {
+        let mut reconnect_delay = INITIAL_RECONNECT_DELAY_SECS;
+
         loop {
-            let connector = ButtplugRemoteClientConnector::<ButtplugWebsocketClientTransport, ButtplugClientJSONSerializer>::new(
-                ButtplugWebsocketClientTransport::new_insecure_connector(&server_url),
-            );
-            match c.connect(connector).await {
+            let client = ButtplugClient::new("Video Player");
+            let mut events = client.event_stream();
+            let connector = ButtplugRemoteClientConnector::<
+                ButtplugWebsocketClientTransport,
+                ButtplugClientJSONSerializer,
+            >::new(ButtplugWebsocketClientTransport::new_insecure_connector(&server_url));
+
+            match client.connect(connector).await {
                 Ok(_) => {
                     info!("Connected to Intiface server at {}", server_url);
-                    break;
+                    reconnect_delay = INITIAL_RECONNECT_DELAY_SECS;
+
+                    let mut scan_interval =
+                        tokio::time::interval(Duration::from_secs(SCAN_INTERVAL_SECS));
+                    scan_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+                    loop {
+                        tokio::select! {
+                            event = events.next() => {
+                                match event {
+                                    Some(ButtplugClientEvent::DeviceAdded(dev)) => {
+                                        m.assign_device(dev).await;
+                                    }
+                                    Some(ButtplugClientEvent::DeviceRemoved(dev)) => {
+                                        m.remove_device(dev.index()).await;
+                                    }
+                                    Some(ButtplugClientEvent::ServerDisconnect) => {
+                                        warn!("Intiface server disconnected");
+                                        break;
+                                    }
+                                    Some(ButtplugClientEvent::Error(err)) => {
+                                        warn!("Intiface client error: {:?}", err);
+                                    }
+                                    None => {
+                                        warn!("Intiface event stream closed");
+                                        break;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            _ = scan_interval.tick() => {
+                                if m.needs_scan().await {
+                                    if let Err(e) = client.start_scanning().await {
+                                        warn!("Scan failed: {}", e);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    m.clear_devices().await;
+                    info!("Reconnecting to Intiface in {}s...", reconnect_delay);
+                    tokio::time::sleep(Duration::from_secs(reconnect_delay)).await;
                 }
                 Err(e) => {
                     warn!(
                         "Failed to connect to Intiface (retrying in {}s): {}",
-                        RECONNECT_DELAY_SECS, e
+                        reconnect_delay, e
                     );
-                    tokio::time::sleep(Duration::from_secs(RECONNECT_DELAY_SECS)).await;
+                    tokio::time::sleep(Duration::from_secs(reconnect_delay)).await;
+                    reconnect_delay = reconnect_delay
+                        .saturating_mul(2)
+                        .min(MAX_RECONNECT_DELAY_SECS);
                 }
-            }
-        }
-    });
-
-    // Event stream handler
-    let m = mgr.clone();
-    let mut events = client.event_stream();
-    tokio::spawn(async move {
-        while let Some(event) = events.next().await {
-            match event {
-                ButtplugClientEvent::DeviceAdded(dev) => {
-                    m.assign_device(dev).await;
-                }
-                ButtplugClientEvent::DeviceRemoved(dev) => {
-                    m.remove_device(dev.index()).await;
-                }
-                ButtplugClientEvent::ServerDisconnect => {
-                    warn!("Intiface server disconnected");
-                }
-                _ => {}
             }
         }
     });
@@ -189,20 +258,9 @@ pub async fn initialize(server_url: &str) -> Result<(), ButtplugClientError> {
     tokio::spawn(async move {
         loop {
             m.send_commands().await;
-            tokio::time::sleep(Duration::from_millis(CONTROL_INTERVAL_MS)).await;
-        }
-    });
-
-    // Periodic re-scan when devices are missing
-    let m = mgr.clone();
-    let c = client.clone();
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(Duration::from_secs(SCAN_INTERVAL_SECS)).await;
-            if m.needs_scan().await {
-                if let Err(e) = c.start_scanning().await {
-                    warn!("Scan failed: {}", e);
-                }
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(CONTROL_INTERVAL_MS)) => {}
+                _ = m.stop_notify.notified() => {}
             }
         }
     });
@@ -210,41 +268,91 @@ pub async fn initialize(server_url: &str) -> Result<(), ButtplugClientError> {
     Ok(())
 }
 
-pub fn set_oscillate(value: f64) {
-    if let Some(m) = MANAGER.get() {
-        m.oscillate_intensity
-            .store(value.clamp(0.0, 1.0), std::sync::atomic::Ordering::Relaxed);
-    }
+/// Allocates a unique ID for a WebSocket control session.
+pub fn register_session() -> u64 {
+    NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed)
 }
 
-pub fn set_vibrate(value: f64) {
-    if let Some(m) = MANAGER.get() {
-        m.vibrate_intensity
-            .store(value.clamp(0.0, 1.0), std::sync::atomic::Ordering::Relaxed);
-    }
-}
+/// Applies oscillate/vibrate updates if no other session holds active control.
+/// Returns `Err(owner_session_id)` if another session currently owns the device.
+pub fn apply_session_command(
+    session_id: u64,
+    oscillate: Option<f64>,
+    vibrate: Option<f64>,
+) -> Result<(), u64> {
+    let Some(m) = MANAGER.get() else {
+        return Ok(());
+    };
 
-pub fn set_active_calibration_points(points: Vec<(f64, f64)>) {
-    if let Some(m) = MANAGER.get() {
-        if let Ok(mut guard) = m.active_calibration_points.write() {
-            *guard = points;
+    let mut state = m.control_state.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(owner) = state.active_session {
+        if owner != session_id {
+            return Err(owner);
         }
     }
+
+    let new_osc = oscillate
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(0.0, 1.0))
+        .unwrap_or(state.oscillate_intensity);
+    let new_vib = vibrate
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(0.0, 1.0))
+        .unwrap_or(state.vibrate_intensity);
+
+    state.oscillate_intensity = new_osc;
+    state.vibrate_intensity = new_vib;
+
+    if new_osc == 0.0 && new_vib == 0.0 {
+        state.active_session = None;
+    } else {
+        state.active_session = Some(session_id);
+    }
+
+    Ok(())
 }
 
-pub fn get_active_calibration_points() -> Vec<(f64, f64)> {
-    if let Some(m) = MANAGER.get() {
-        m.active_calibration_points
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    } else {
-        vec![(0.0, 0.0)]
+/// Releases control and resets hardware intensities to 0.0 if `session_id` was the active owner.
+pub fn release_session(session_id: u64) {
+    let Some(m) = MANAGER.get() else {
+        return;
+    };
+
+    let released = {
+        let mut state = m.control_state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.active_session == Some(session_id) {
+            state.active_session = None;
+            state.oscillate_intensity = 0.0;
+            state.vibrate_intensity = 0.0;
+            true
+        } else {
+            false
+        }
+    };
+
+    if released {
+        info!(
+            "Session {} disconnected; hardware intensities reset to 0.0",
+            session_id
+        );
+        m.stop_notify.notify_one();
     }
 }
 
 pub fn set_max_intensity_limit(limit: f64) {
+    if !limit.is_finite() {
+        return;
+    }
     if let Some(m) = MANAGER.get() {
-        m.max_intensity_limit.store(limit.clamp(0.0, 1.0), std::sync::atomic::Ordering::Relaxed);
+        m.max_intensity_limit
+            .store(limit.clamp(0.0, 1.0), Ordering::Relaxed);
+    }
+}
+
+pub fn get_max_intensity_limit() -> f64 {
+    if let Some(m) = MANAGER.get() {
+        m.max_intensity_limit.load(Ordering::Relaxed).clamp(0.0, 1.0)
+    } else {
+        DEFAULT_MAX_INTENSITY_LIMIT
     }
 }

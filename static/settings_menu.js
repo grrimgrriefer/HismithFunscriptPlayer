@@ -13,7 +13,7 @@ import {
     getLastIntensityStats
 } from './funscript_handler.js';
 import {
-    toFunscriptPath,
+    toFunscriptUrl,
     getCurrentVideoPath,
     getCurrentFunscriptUrl,
     intensityToColor,
@@ -26,11 +26,18 @@ import { renderIntensityGraphHUD } from './funscript_display_graphs.js';
 import {
     setupCalibration,
     stopCalibration,
-    saveCalibrationOnClose,
+    waitForCalibrationSync,
     updateSettingsActiveProfileDisplay
 } from './calibration.js';
 
+const LOOP_MODE_KEY = 'loopEnabled';
+
 let initialized = false;
+let loopEnabled = localStorage.getItem(LOOP_MODE_KEY) === 'true';
+
+export function isLoopEnabled() {
+    return loopEnabled;
+}
 
 // ── Public API ─────────────────────────────────────────────────────────
 
@@ -79,7 +86,7 @@ export async function refreshVariantsForCurrentVideo() {
     const videoPath = getCurrentVideoPath();
     if (!videoPath) return;
 
-    const listUrl = `/site/funscripts/${toFunscriptPath(videoPath)}?list=1`;
+    const listUrl = `${toFunscriptUrl(videoPath)}?list=1`;
 
     try {
         const resp = await fetch(listUrl);
@@ -131,25 +138,27 @@ export function updateIntensityDisplay() {
     const durEl = document.getElementById('pause-dur-val');
 
     if (peakEl) {
-        peakEl.textContent = isFinite(stats.peak)
+        peakEl.textContent = Number.isFinite(stats.peak)
             ? Math.round(stats.peak)
             : '--';
-        peakEl.style.color = isFinite(stats.peak)
+        peakEl.style.color = Number.isFinite(stats.peak)
             ? intensityToColor(stats.peak)
             : '';
     }
     if (avgEl) {
-        avgEl.textContent = isFinite(stats.avg) ? Math.round(stats.avg) : '--';
-        avgEl.style.color = isFinite(stats.avg)
+        avgEl.textContent = Number.isFinite(stats.avg)
+            ? Math.round(stats.avg)
+            : '--';
+        avgEl.style.color = Number.isFinite(stats.avg)
             ? intensityToColor(stats.avg)
             : '';
     }
     if (volEl) {
-        volEl.textContent = isFinite(stats.volatility)
+        volEl.textContent = Number.isFinite(stats.volatility)
             ? Number(stats.volatility).toFixed(1)
             : '--';
-        volEl.style.color = isFinite(stats.volatility)
-            ? volatilityToColor(stats.volatility || 0)
+        volEl.style.color = Number.isFinite(stats.volatility)
+            ? volatilityToColor(stats.volatility)
             : '';
     }
     if (durEl) {
@@ -177,11 +186,18 @@ export function isHardLimitUnlocked() {
 
 async function syncMaxLimit(maxIntensityLimit) {
     try {
-        await fetch('/api/max-intensity-limit', {
+        const resp = await fetch('/api/max-intensity-limit', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ max_intensity_limit: maxIntensityLimit })
         });
+        if (resp.ok) {
+            window.dispatchEvent(
+                new CustomEvent('max-intensity-limit-changed', {
+                    detail: { limit: maxIntensityLimit }
+                })
+            );
+        }
     } catch (err) {
         console.error('Failed to sync max limit to server:', err);
     }
@@ -228,11 +244,20 @@ function initLoopToggle(menu) {
     const btn = menu.querySelector('#loop-toggle');
     if (!btn) return;
 
+    const applyLoopState = () => {
+        btn.textContent = `Loop: ${loopEnabled ? 'On' : 'Off'}`;
+        const video = document.querySelector('#video-player video');
+        if (video) {
+            video.loop = loopEnabled;
+        }
+    };
+
+    applyLoopState();
+
     btn.addEventListener('click', () => {
-        const video = document.querySelector('video');
-        if (!video) return;
-        video.loop = !video.loop;
-        btn.textContent = `Loop: ${video.loop ? 'On' : 'Off'}`;
+        loopEnabled = !loopEnabled;
+        localStorage.setItem(LOOP_MODE_KEY, String(loopEnabled));
+        applyLoopState();
     });
 }
 
@@ -276,8 +301,16 @@ function initHardLimit(menu) {
     const input = menu.querySelector('#max-intensity-limit-input');
     if (!input) return;
 
-    input.value = getAbsoluteMaximum().toString();
+    const initialLimit = getAbsoluteMaximum();
+    input.value = initialLimit.toString();
     input.disabled = true;
+
+    syncMaxLimit(initialLimit);
+    window.addEventListener('ws-status', (e) => {
+        if (e.detail?.status === 'connected') {
+            syncMaxLimit(getAbsoluteMaximum());
+        }
+    });
 
     if (lockBtn) {
         lockBtn.addEventListener('click', () => {
@@ -297,13 +330,15 @@ function initHardLimit(menu) {
     }
 
     input.addEventListener('change', () => {
-        const value = parseInt(input.value, 10);
-        if (value >= 0 && value <= 100) {
+        const raw = input.value.trim();
+        const value = raw === '' ? NaN : Number(raw);
+        if (Number.isInteger(value) && value >= 0 && value <= 100) {
             setAbsoluteMaximum(value);
+            input.value = getAbsoluteMaximum().toString();
             syncMaxLimit(value);
         } else {
             showTemporaryOverlayMessage(
-                'Please enter a value between 0 and 100.'
+                'Please enter a whole number between 0 and 100.'
             );
             input.value = getAbsoluteMaximum().toString();
         }
@@ -396,9 +431,9 @@ export async function closeCalibrationOverlay() {
     stopCalibration();
 
     try {
-        await saveCalibrationOnClose();
+        await waitForCalibrationSync();
     } catch (err) {
-        console.error('Failed to save calibration on close', err);
+        console.error('Failed to sync calibration on close', err);
     }
 
     updateIntensityDisplay();

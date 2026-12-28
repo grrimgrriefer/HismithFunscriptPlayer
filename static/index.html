@@ -17,12 +17,18 @@
             <div class="sort-container">
                 <span class="sort-label-title">Order by:</span>
                 <div class="sort-buttons" id="sort-buttons">
-                    <button class="sort-btn" data-sort="peak" title="Sort by Peak Intensity">🔺 <span class="sort-label">Peak</span></button>
-                    <button class="sort-btn" data-sort="avg" title="Sort by Average Intensity">🌡️ <span class="sort-label">Avg</span></button>
-                    <button class="sort-btn" data-sort="volatility" title="Sort by Volatility">⚡️ <span class="sort-label">Volatility</span></button>
-                    <button class="sort-btn" data-sort="duration" title="Sort by Duration">⏱️ <span class="sort-label">Duration</span></button>
-                    <button class="sort-btn" data-sort="likes" title="Sort by Liked">❤️ <span class="sort-label">Liked</span></button>
-                    <button class="sort-btn" data-sort="views" title="Sort by Most Viewed">👁️ <span class="sort-label">Views</span></button>
+                    <button class="sort-btn" data-sort="peak" title="Sort by Peak Intensity">🔺 <span
+                            class="sort-label">Peak</span></button>
+                    <button class="sort-btn" data-sort="avg" title="Sort by Average Intensity">🌡️ <span
+                            class="sort-label">Avg</span></button>
+                    <button class="sort-btn" data-sort="volatility" title="Sort by Volatility">⚡️ <span
+                            class="sort-label">Volatility</span></button>
+                    <button class="sort-btn" data-sort="duration" title="Sort by Duration">⏱️ <span
+                            class="sort-label">Duration</span></button>
+                    <button class="sort-btn" data-sort="likes" title="Sort by Liked">❤️ <span
+                            class="sort-label">Liked</span></button>
+                    <button class="sort-btn" data-sort="views" title="Sort by Most Viewed">👁️ <span
+                            class="sort-label">Views</span></button>
                 </div>
             </div>
             <div id="directory-tree"></div>
@@ -37,15 +43,20 @@
                                 <span class="pause-now-watching">Now Watching</span>
                                 <h2 id="pause-video-title" class="pause-video-title"></h2>
                             </div>
-                            <button id="pause-up-next-btn" class="btn btn-sm pause-up-next-btn" title="Show Up Next suggestions">
+                            <button id="pause-up-next-btn" class="btn btn-sm pause-up-next-btn"
+                                title="Show Up Next suggestions">
                                 🎲 Up Next
                             </button>
                         </div>
                         <div id="pause-stats-row" class="pause-stats-row">
-                            <span class="pause-stat-badge">🔺 <span id="pause-peak-val" class="bold-val">--</span> peak</span>
-                            <span class="pause-stat-badge">🌡️ <span id="pause-avg-val" class="bold-val">--</span> avg</span>
-                            <span class="pause-stat-badge">⚡️ <span id="pause-vol-val" class="bold-val">--</span> vol</span>
-                            <span class="pause-stat-badge">⏱️ <span id="pause-dur-val" class="bold-val">--</span> dur</span>
+                            <span class="pause-stat-badge">🔺 <span id="pause-peak-val" class="bold-val">--</span>
+                                peak</span>
+                            <span class="pause-stat-badge">🌡️ <span id="pause-avg-val" class="bold-val">--</span>
+                                avg</span>
+                            <span class="pause-stat-badge">⚡️ <span id="pause-vol-val" class="bold-val">--</span>
+                                vol</span>
+                            <span class="pause-stat-badge">⏱️ <span id="pause-dur-val" class="bold-val">--</span>
+                                dur</span>
                         </div>
                     </div>
                 </div>
@@ -118,9 +129,10 @@
             </div>
 
             <div class="form-group mt-sm">
-                <div style="display: flex; justify-content: space-between; align-items: center;">
+                <div class="calibration-links-row">
                     <button id="calibration-button" class="btn btn-sm">Calibration</button>
-                    <a href="/site/calibration/mobile" target="_blank" class="small" style="color: #90ee90; text-decoration: none;">📱 Mobile Page</a>
+                    <a href="/site/calibration/mobile" target="_blank" class="small mobile-calibration-link">📱 Mobile
+                        Page</a>
                 </div>
                 <div class="settings-active-profile-wrap mt-xs">
                     <span class="muted small">Active Profile:</span>
@@ -159,9 +171,11 @@
                 <button id="calibration-close-btn" class="btn btn-sm overlay-close-btn" title="Close">✕</button>
                 <div class="card">
                     <h2>Calibration</h2>
-                    <p class="small">Select a preset intensity, click Start, and tap along with the physical device (by tapping the
-                        spinner or using spacebar). Save each calibration point to build your profile.
-                        <a href="/site/calibration/mobile" target="_blank" style="display:block; margin-top:4px; color:#87cefa;">Prefer calibrating on phone? Open Mobile Calibration 📱</a>
+                    <p class="small">Select a preset intensity, click Start, and tap along with the physical device (by
+                        tapping the
+                        spinner or using spacebar). Save each calibration point, then click Save to store your profile.
+                        <a href="/site/calibration/mobile" target="_blank" class="calibration-mobile-hint">Prefer
+                            calibrating on phone? Open Mobile Calibration 📱</a>
                     </p>
 
                     <div class="preset-row" id="preset-buttons"></div>
@@ -170,6 +184,8 @@
                         <label class="small" for="profile-select">Profile:</label>
                         <select id="profile-select" class="profile-select"></select>
                         <input id="profile-name" type="text" placeholder="New name..." class="profile-name-input" />
+                        <button id="save-profile-btn" type="button" class="btn btn-sm btn-save" title="Save Profile">💾
+                            Save</button>
                     </div>
 
                     <div id="spinner-wrap">
@@ -205,10 +221,14 @@
                                 <span class="muted">Measured BPM:</span>
                                 <strong id="measured-bpm">—</strong>
                                 <div class="bpm-manual-controls">
-                                    <button id="bpm-dec5-btn" class="btn btn-sm bpm-adjust-btn" title="Decrease BPM by 5" disabled>-5</button>
-                                    <button id="bpm-dec-btn" class="btn btn-sm bpm-adjust-btn" title="Decrease BPM by 1" disabled>-1</button>
-                                    <button id="bpm-inc-btn" class="btn btn-sm bpm-adjust-btn" title="Increase BPM by 1" disabled>+1</button>
-                                    <button id="bpm-inc5-btn" class="btn btn-sm bpm-adjust-btn" title="Increase BPM by 5" disabled>+5</button>
+                                    <button id="bpm-dec5-btn" class="btn btn-sm bpm-adjust-btn"
+                                        title="Decrease BPM by 5" disabled>-5</button>
+                                    <button id="bpm-dec-btn" class="btn btn-sm bpm-adjust-btn" title="Decrease BPM by 1"
+                                        disabled>-1</button>
+                                    <button id="bpm-inc-btn" class="btn btn-sm bpm-adjust-btn" title="Increase BPM by 1"
+                                        disabled>+1</button>
+                                    <button id="bpm-inc5-btn" class="btn btn-sm bpm-adjust-btn"
+                                        title="Increase BPM by 5" disabled>+5</button>
                                 </div>
                             </div>
                             <button id="save-point-btn" class="preset-btn btn-save" disabled>Save Point</button>
@@ -217,7 +237,8 @@
                         <div class="row row-actions">
                             <button id="start-button" class="preset-btn">Start</button>
                             <button id="stop-button" class="preset-btn">Stop</button>
-                            <button id="sync-spinner-btn" class="preset-btn" title="Reset spinner angle to 0 without affecting BPM">Sync Spinner</button>
+                            <button id="sync-spinner-btn" class="preset-btn"
+                                title="Reset spinner angle to 0 without affecting BPM">Sync Spinner</button>
                             <button id="reset-button" class="preset-btn">Reset Taps</button>
                         </div>
                     </div>

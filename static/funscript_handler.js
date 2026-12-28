@@ -1,20 +1,52 @@
 // static/funscript_handler.js
 
-export let funscriptActions = [];
-export let intensityActions = [];
+const MAX_INTENSITY_LIMIT_KEY = 'maxIntensityLimit';
+const VIBRATE_MODE_KEY = 'vibrateMode';
+const SPEED_MODE_KEY = 'speedMode';
 
-let currentVideoRawMaxIntensity = 0;
-let maxIntensityLimit = 60;
-let vibrateMode = 'Rate';
-let selectedVariant = 'original';
-let selectedSpeed = 'normal';
-let lastBeatAt = null;
-let lastPeak = 0;
-let lastAvg = 0;
-let lastVolatility = 0;
-let lastDuration = 0;
+const DEFAULT_MAX_INTENSITY_LIMIT = 60;
+const VALID_VIBRATE_MODES = ['Rate', 'Beat'];
+const VALID_SPEED_MODES = ['quarterbeat', 'halfbeat', 'normal', 'doublebeat'];
+
+function loadMaxIntensityLimit() {
+    const saved = localStorage.getItem(MAX_INTENSITY_LIMIT_KEY);
+    if (saved === null || saved.trim() === '') {
+        return DEFAULT_MAX_INTENSITY_LIMIT;
+    }
+    const parsed = Number(saved);
+    if (Number.isInteger(parsed) && parsed >= 0 && parsed <= 100) {
+        return parsed;
+    }
+    return DEFAULT_MAX_INTENSITY_LIMIT;
+}
+
+function loadEnumSetting(key, validValues, fallback) {
+    const saved = localStorage.getItem(key);
+    return validValues.includes(saved) ? saved : fallback;
+}
+
+let funscriptActions = [];
+let intensityActions = [];
 
 let beatTimes = [];
+let currentVideoRawMaxIntensity = 0;
+let maxIntensityLimit = loadMaxIntensityLimit();
+let vibrateMode = loadEnumSetting(
+    VIBRATE_MODE_KEY,
+    VALID_VIBRATE_MODES,
+    'Rate'
+);
+let selectedVariant = 'original';
+let selectedSpeed = loadEnumSetting(
+    SPEED_MODE_KEY,
+    VALID_SPEED_MODES,
+    'normal'
+);
+let lastBeatAt = null;
+let lastPeak = NaN;
+let lastAvg = NaN;
+let lastVolatility = NaN;
+let lastDuration = 0;
 
 function updateBeatTimes() {
     beatTimes = [];
@@ -69,21 +101,31 @@ export async function loadFunscript(funscriptUrl) {
         } else {
             intensityActions = [];
         }
-        lastPeak = data?.peak || 0;
-        lastAvg = data?.average || 0;
-        lastVolatility = data?.volatility || 0;
-        lastDuration = data?.duration || 0;
+        lastPeak = Number.isFinite(data?.peak) ? data.peak : NaN;
+        lastAvg = Number.isFinite(data?.average) ? data.average : NaN;
+        lastVolatility = Number.isFinite(data?.volatility)
+            ? data.volatility
+            : NaN;
+        lastDuration = Number.isFinite(data?.duration) ? data.duration : 0;
     } catch (error) {
         console.error('Failed to load funscript:', error);
         funscriptActions = [];
         intensityActions = [];
         beatTimes = [];
         lastBeatAt = null;
-        lastPeak = 0;
-        lastAvg = 0;
-        lastVolatility = 0;
+        lastPeak = NaN;
+        lastAvg = NaN;
+        lastVolatility = NaN;
         lastDuration = 0;
     }
+}
+
+export function getFunscriptActions() {
+    return funscriptActions;
+}
+
+export function getIntensityActions() {
+    return intensityActions;
 }
 
 export function getLastIntensityStats() {
@@ -115,7 +157,9 @@ export function getCurrentVideoMaxIntensity() {
 }
 
 export function setVibrateMode(mode) {
+    if (!VALID_VIBRATE_MODES.includes(mode)) return;
     vibrateMode = mode;
+    localStorage.setItem(VIBRATE_MODE_KEY, mode);
 }
 
 export function getVibrateMode() {
@@ -123,7 +167,10 @@ export function getVibrateMode() {
 }
 
 export function setAbsoluteMaximum(max) {
-    maxIntensityLimit = max;
+    const parsed = Number(max);
+    if (!Number.isFinite(parsed)) return;
+    maxIntensityLimit = Math.round(Math.max(0, Math.min(100, parsed)));
+    localStorage.setItem(MAX_INTENSITY_LIMIT_KEY, String(maxIntensityLimit));
 }
 
 export function getAbsoluteMaximum() {
@@ -168,7 +215,9 @@ export function getSelectedFunscriptVariant() {
 }
 
 export function setSelectedSpeed(speed) {
+    if (!VALID_SPEED_MODES.includes(speed)) return;
     selectedSpeed = speed;
+    localStorage.setItem(SPEED_MODE_KEY, speed);
 }
 
 export function getSelectedSpeed() {

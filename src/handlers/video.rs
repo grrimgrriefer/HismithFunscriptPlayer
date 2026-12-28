@@ -11,7 +11,7 @@ use crate::utils;
 use actix_files::NamedFile;
 use actix_web::{
     Error, HttpRequest, HttpResponse,
-    error::ErrorNotFound,
+    error::{ErrorForbidden, ErrorNotFound},
     http::header::{self, ContentDisposition, DispositionType},
     web,
 };
@@ -26,7 +26,10 @@ pub async fn handle_video(
     let requested = path.into_inner();
     let root = &config.video_share_path;
 
-    let full_path = utils::resolve_safe_path(root, &requested)?;
+    let full_path = utils::resolve_safe_existing_path(root, &requested).await?;
+    if !full_path.is_file() || !utils::is_allowed_video_path(&full_path) {
+        return Err(ErrorForbidden("Not an allowed video file"));
+    }
 
     info!("Serving video: {}", full_path.display());
 
@@ -37,6 +40,7 @@ pub async fn handle_video(
 
     let mut response = file
         .use_last_modified(true)
+        .use_etag(true)
         .set_content_disposition(ContentDisposition {
             disposition: DispositionType::Inline,
             parameters: vec![],
@@ -45,7 +49,7 @@ pub async fn handle_video(
 
     response.headers_mut().insert(
         header::CACHE_CONTROL,
-        header::HeaderValue::from_static("public, max-age=31536000"),
+        header::HeaderValue::from_static("no-cache"),
     );
 
     Ok(response)

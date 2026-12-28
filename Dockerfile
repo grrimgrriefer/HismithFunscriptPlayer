@@ -1,11 +1,11 @@
 # ---- Build Stage ----
-FROM rust:1-slim-bookworm as builder
+FROM rust:1-slim-bookworm AS builder
 
 WORKDIR /app
 
-# Install system dependencies for rusqlite (bundled feature should help, but just in case)
+# Install build dependencies (for cargo-audit / TLS)
 RUN apt-get update && \
-    apt-get install -y pkg-config libssl-dev libdbus-1-dev libudev-dev && \
+    apt-get install -y --no-install-recommends pkg-config libssl-dev && \
     rm -rf /var/lib/apt/lists/*
 
 # Install cargo-audit for security scanning
@@ -32,8 +32,10 @@ FROM debian:bookworm-slim
 
 WORKDIR /app
 
-# Install runtime dependencies (for rusqlite and others)
-RUN apt-get update && apt-get install -y libsqlite3-0 ca-certificates ffmpeg && rm -rf /var/lib/apt/lists/*
+# Install runtime dependencies (ffmpeg/ffprobe for thumbnails & duration analysis, ca-certificates for TLS)
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates ffmpeg && \
+    rm -rf /var/lib/apt/lists/*
 
 # Create a non-privileged user and group
 RUN groupadd -g 10001 appuser && \

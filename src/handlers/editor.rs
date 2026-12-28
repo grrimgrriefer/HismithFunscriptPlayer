@@ -3,21 +3,15 @@
 //! Funscript editor handler module
 //!
 //! Serves the in-browser funscript editor page and handles saving edited
-//! funscript data. Accepts a video path, tap-timestamps list, and optional variant
-//! name, validates inputs for path safety and variant format, then writes
-//! the resulting .funscript file under FUNSCRIPT_SHARE_PATH. Triggers a
-//! background cache refresh after successful writes.
+//! funscript data via FunscriptRepository.
 
-use crate::AppConfig;
-use crate::device::device_manager;
+use crate::AppState;
 use crate::funscript::{self, structs::FunscriptData};
-use crate::funscripts_cache;
+use crate::funscript_repository::{FunscriptRepository, SaveFunscriptError};
 use crate::utils;
 use actix_files::NamedFile;
 use actix_web::{Error, HttpResponse, Responder, web};
 use serde::Deserialize;
-use std::path::PathBuf;
-use tokio::fs;
 
 /// Serve the in-browser funscript editor page (static HTML).
 pub async fn handle_editor_page() -> Result<impl Responder, Error> {
@@ -33,6 +27,7 @@ pub struct CalculateDraftIntensityPayload {
 
 /// Provide intensity values for the 'draft' funscript the user is authoring in the editor page.
 pub async fn calculate_draft_intensity(
+    state: web::Data<AppState>,
     payload: web::Json<CalculateDraftIntensityPayload>,
 ) -> impl Responder {
     let taps = payload.into_inner().taps;
@@ -48,10 +43,11 @@ pub async fn calculate_draft_intensity(
         }));
     }
 
-    let cal_points = device_manager::get_active_calibration_points();
+    let cal_points = state.get_active_calibration_points();
     let intensity_curve = funscript::curves::actions_to_intensity_curve(&actions, &cal_points);
     let (average, peak) = funscript::curves::calculate_intensity_stats(&intensity_curve);
-    let (volatility, sections) = funscript::volatility::calculate_volatility_with_sections(&actions);
+    let (volatility, sections) =
+        funscript::volatility::calculate_volatility_with_sections(&actions);
 
     HttpResponse::Ok().json(serde_json::json!({
         "peak": peak,
@@ -70,24 +66,25 @@ pub struct SaveFunscriptPayload {
 }
 
 pub async fn save_funscript(
-    config: web::Data<AppConfig>,
+    repo: web::Data<FunscriptRepository>,
     payload: web::Json<SaveFunscriptPayload>,
 ) -> impl Responder {
     let request = payload.into_inner();
-    let share_path = &config.funscript_share_path;
 
-    let relative_video_path = PathBuf::from(&request.video_path);
-    if !utils::is_safe_relative_path(&relative_video_path) {
-        log::warn!("Rejected unsafe video path: {}", request.video_path);
-        return HttpResponse::BadRequest().json("Invalid video path.");
-    }
+    let (relative_video_path, _) =
+        match utils::resolve_existing_video_path(repo.video_base(), &request.video_path).await {
+            Ok(paths) => paths,
+            Err(e) => {
+                log::warn!("Rejected video path '{}': {}", request.video_path, e);
+                let status = e.as_response_error().status_code();
+                return HttpResponse::build(status).json(e.to_string());
+            }
+        };
 
-    let variant = match normalize_variant(request.variant.as_deref()) {
+    let variant = match FunscriptRepository::normalize_variant(request.variant.as_deref()) {
         Ok(v) => v,
         Err(msg) => return HttpResponse::BadRequest().json(msg),
     };
-
-    let output_path = utils::build_funscript_path(share_path, &relative_video_path, variant.as_deref());
 
     let actions = funscript::generation::generate_funscript_actions_from_taps(&request.taps);
     let funscript_data = FunscriptData {
@@ -95,56 +92,21 @@ pub async fn save_funscript(
         ..Default::default()
     };
 
-    let funscript_json = match serde_json::to_string_pretty(&funscript_data) {
-        Ok(json) => json,
-        Err(err) => {
-            log::error!("Failed to serialize funscript: {err}");
-            return HttpResponse::InternalServerError().json("Failed to generate funscript file.");
-        }
-    };
-
-    if let Some(parent_dir) = output_path.parent() {
-        if let Err(err) = fs::create_dir_all(parent_dir).await {
-            log::error!("Failed to create directory {:?}: {}", parent_dir, err);
-            return HttpResponse::InternalServerError()
-                .json("Failed to create directory for funscript.");
-        }
-    }
-
-    if let Err(err) = fs::write(&output_path, &funscript_json).await {
-        log::error!("Failed to write funscript file {:?}: {}", output_path, err);
-        return HttpResponse::InternalServerError().json("Failed to save funscript file.");
-    }
-
-    let cache_path = share_path.join(funscripts_cache::CACHE_FILE_NAME);
-    let rel_key = funscripts_cache::cache_key(share_path, &output_path);
-    update_cache_in_background(cache_path, rel_key, funscript_json);
-
-    log::info!("Saved funscript to {:?}", output_path);
-    HttpResponse::Ok().json("Funscript saved successfully.")
-}
-
-fn normalize_variant(variant: Option<&str>) -> Result<Option<String>, &'static str> {
-    let Some(v) = variant
-        .map(str::trim)
-        .filter(|v| !v.is_empty() && *v != "original")
-    else {
-        return Ok(None);
-    };
-
-    if v.chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    match repo
+        .save_funscript(&relative_video_path, variant.as_deref(), &funscript_data)
+        .await
     {
-        Ok(Some(v.to_string()))
-    } else {
-        Err("Invalid variant. Use letters, numbers, '_' or '-'.")
-    }
-}
-
-fn update_cache_in_background(cache_path: PathBuf, rel_key: String, content: String) {
-    tokio::spawn(async move {
-        if let Err(e) = funscripts_cache::update_single_entry(&cache_path, &rel_key, &content).await {
-            log::warn!("Failed to update single funscript cache entry for {rel_key}: {e}");
+        Ok(output_path) => {
+            log::info!("Saved funscript to {:?}", output_path);
+            HttpResponse::Ok().json("Funscript saved successfully.")
         }
-    });
+        Err(SaveFunscriptError::Forbidden(msg)) => {
+            log::warn!("Rejected unsafe funscript output path: {}", msg);
+            HttpResponse::Forbidden().json("Invalid output path.")
+        }
+        Err(SaveFunscriptError::Internal(msg)) => {
+            log::error!("Failed to save funscript: {}", msg);
+            HttpResponse::InternalServerError().json("Failed to save funscript file.")
+        }
+    }
 }

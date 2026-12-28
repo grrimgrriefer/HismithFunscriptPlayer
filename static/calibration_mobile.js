@@ -1,10 +1,12 @@
 // static/calibration_mobile.js
 
 import { initWebSocket, isWebSocketConnected } from './socket.js';
+import { addPressListener } from './utils.js';
 import {
     setupCalibration,
     refreshDisplays,
-    stopCalibration
+    stopCalibration,
+    handleSpinnerTap
 } from './calibration.js';
 
 function updateWsBadge(status) {
@@ -12,13 +14,13 @@ function updateWsBadge(status) {
     if (!badge) return;
 
     if (status === 'connected') {
-        badge.textContent = 'WS Online';
+        badge.textContent = 'Socket Online';
         badge.className = 'mobile-ws-badge connected';
     } else if (status === 'connecting') {
         badge.textContent = 'Connecting...';
         badge.className = 'mobile-ws-badge';
     } else {
-        badge.textContent = 'WS Offline';
+        badge.textContent = 'Socket Offline';
         badge.className = 'mobile-ws-badge disconnected';
     }
 }
@@ -44,6 +46,26 @@ export function autoScaleToFit() {
     } else {
         card.style.transform = 'none';
     }
+}
+
+function bindMobileTapPad() {
+    const tapPad = document.getElementById('tap-pad');
+    if (!tapPad) return;
+
+    // #calibration-spinner sits inside #tap-pad and has its own listener in calibration.js,
+    // so skip events originating from the spinner to avoid double-triggering.
+    addPressListener(tapPad, (e) => {
+        if (e.target.closest('#calibration-spinner')) return;
+        handleSpinnerTap();
+    });
+
+    tapPad.addEventListener('keydown', (e) => {
+        if (e.target.closest('#calibration-spinner')) return;
+        if (e.key === ' ' || e.key === 'Spacebar') {
+            e.preventDefault();
+            handleSpinnerTap();
+        }
+    });
 }
 
 async function initMobileCalibration() {
@@ -89,6 +111,8 @@ async function initMobileCalibration() {
             autoScaleToFit();
         });
     }
+
+    bindMobileTapPad();
 
     // Initialize calibration components and profiles
     await setupCalibration();

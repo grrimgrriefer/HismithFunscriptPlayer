@@ -3,23 +3,24 @@
 //! Main entry point for the Video Player web server.
 //!
 //! Loads .env and initializes logging. Spawns background tasks for:
-//! - funscript cache initialization when FUNSCRIPT_SHARE_PATH is set
+//! - funscript cache initialization via FunscriptRepository
 //! - Intiface initialization via device::device_manager::initialize()
 //!
-//! Configures Actix HTTP server with logging and permissive CORS. Bind address is
-//! controlled by HOST_IP and SERVER_PORT environment variables
+//! Configures Actix HTTP server with logging. Bind address is
+//! controlled by HOST_IP and SERVER_PORT environment variables.
 
-use actix_cors::Cors;
 use actix_web::{App, HttpServer, middleware::Logger, web};
 use env_logger::Env;
 use hismith_player_site::{
-    AppConfig, 
-    device::device_manager, 
-    routes, 
-    handlers::video_stats::{self, StatsQueue}
+    AppConfig,
+    AppState,
+    device::device_manager,
+    funscript_repository::FunscriptRepository,
+    handlers::video_stats::{self, StatsQueue},
+    routes,
 };
-use tokio::sync::mpsc;
 use log::{error, info};
+use tokio::sync::mpsc;
 
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
@@ -28,10 +29,15 @@ async fn main() -> std::io::Result<()> {
 
     let config = AppConfig::from_env().expect("Failed to load application configuration");
 
+    let funscript_repo = FunscriptRepository::new(
+        config.video_share_path.clone(),
+        config.funscript_share_path.clone(),
+    );
+
     info!("Starting background cache");
-    let cache_base = config.funscript_share_path.clone();
+    let repo_for_cache = funscript_repo.clone();
     tokio::spawn(async move {
-        match hismith_player_site::funscripts_cache::get_cache_for_base(&cache_base).await {
+        match repo_for_cache.get_cache_strict().await {
             Ok(_) => info!("Funscript cache ready"),
             Err(e) => error!("Funscript cache error: {}", e),
         }
@@ -49,6 +55,8 @@ async fn main() -> std::io::Result<()> {
 
     let bind_address = config.bind_address();
     let config_data = web::Data::new(config);
+    let app_state = web::Data::new(AppState::new());
+    let repo_data = web::Data::new(funscript_repo);
 
     info!("Starting stats worker...");
     let (stats_tx, stats_rx) = mpsc::channel(256);
@@ -62,15 +70,10 @@ async fn main() -> std::io::Result<()> {
     HttpServer::new(move || {
         App::new()
             .app_data(config_data.clone())
+            .app_data(app_state.clone())
+            .app_data(repo_data.clone())
             .app_data(stats_queue.clone())
             .wrap(Logger::default())
-            .wrap(
-                Cors::default()
-                    .allow_any_origin()
-                    .allowed_methods(vec!["GET", "POST", "OPTIONS"])
-                    .allow_any_header()
-                    .max_age(3600),
-            )
             .configure(routes::setup_routes)
     })
     .bind(&bind_address)?

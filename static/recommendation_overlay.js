@@ -1,17 +1,70 @@
 // static/recommendation_overlay.js
 
-import {
-    formatDuration,
-    intensityToColor,
-    volatilityToColor,
-    relativeIntensityToColor
-} from './utils.js';
-import { getNodeByPath } from './directory_tree.js';
+import { toThumbnailUrl } from './utils.js';
+import { createStatBadgesFragment } from './utils_ui.js';
+import { getUserStats, setSettingsButtonVisible } from './player_store.js';
 
 const state = {
     nextVideoTimer: null,
     isOverlayVisible: false
 };
+
+function clearCountdownTimer() {
+    if (state.nextVideoTimer) {
+        clearTimeout(state.nextVideoTimer);
+        state.nextVideoTimer = null;
+    }
+}
+
+function hasAnyCandidate(candidates) {
+    return Boolean(
+        candidates?.lower || candidates?.similar || candidates?.higher
+    );
+}
+
+function resetOverlayCards(
+    labels = ['Lower', 'Similar', 'Higher'],
+    showReplay = true
+) {
+    const btnSelectors = [
+        '#next-lower-btn',
+        '#next-similar-btn',
+        '#next-higher-btn'
+    ];
+
+    btnSelectors.forEach((selector, idx) => {
+        const btn = document.querySelector(selector);
+        if (!btn) return;
+
+        btn.disabled = true;
+        btn.onclick = null;
+
+        const labelEl = btn.querySelector('.next-label');
+        if (labelEl) labelEl.textContent = labels[idx];
+
+        const thumbImg = btn.querySelector('.next-thumb');
+        if (thumbImg) {
+            thumbImg.removeAttribute('src');
+            thumbImg.style.display = 'none';
+        }
+
+        const statsEl = btn.querySelector('.next-stats');
+        if (statsEl) statsEl.textContent = 'Loading...';
+    });
+
+    const rerollBtn = document.getElementById('next-reroll-btn');
+    if (rerollBtn) {
+        rerollBtn.disabled = true;
+        rerollBtn.onclick = null;
+        rerollBtn.textContent = '🎲 Reroll';
+    }
+
+    const replayBtn = document.getElementById('next-replay-btn');
+    if (replayBtn) {
+        replayBtn.style.display = showReplay ? 'inline-block' : 'none';
+        replayBtn.onclick = null;
+    }
+}
 
 export function isOverlayVisible() {
     return state.isOverlayVisible;
@@ -19,62 +72,11 @@ export function isOverlayVisible() {
 
 export function hideNextVideoOverlay() {
     state.isOverlayVisible = false;
-    if (state.nextVideoTimer) {
-        clearTimeout(state.nextVideoTimer);
-        state.nextVideoTimer = null;
-    }
+    clearCountdownTimer();
 
     document.getElementById('next-video-overlay')?.classList.add('hidden');
-    const settingsBtn = document.getElementById('settings-button');
-    if (settingsBtn) settingsBtn.style.display = 'block';
-}
-
-function getStatHtml(candidate, mode = 'relative') {
-    if (!candidate) return '';
-
-    const durText = candidate.duration
-        ? formatDuration(candidate.duration)
-        : '—';
-
-    const node = getNodeByPath(candidate.path);
-    const views = node?.user_stats?.views ?? candidate.views ?? 0;
-    const likes = node?.user_stats?.likes ?? candidate.likes ?? 0;
-
-    const userHtml = `<span style="color:#ff4081" title="${likes} likes">❤️ ${likes}</span> <span style="color:#aaa" title="${views} views">👁️ ${views}</span>`;
-
-    if (mode === 'absolute') {
-        const peakColor = intensityToColor(candidate.peak);
-        const avgColor = intensityToColor(candidate.avg);
-        const volColor = volatilityToColor(candidate.volatility);
-
-        return (
-            `<span style="color:${peakColor}">🔺 ${candidate.peak.toFixed(1)} Peak</span><br>` +
-            `<span style="color:${avgColor}">🌡️ ${candidate.avg.toFixed(1)} Avg</span><br>` +
-            `<span style="color:${volColor}">⚡️ ${candidate.volatility.toFixed(1)} Vol</span><br>` +
-            `<span style="color:rgba(255,255,255,0.85)">⏱️ ${durText}</span><br>` +
-            `<span>${userHtml}</span>`
-        );
-    }
-
-    const dPeak = candidate.delta_peak ?? 0;
-    const dAvg = candidate.delta_avg ?? 0;
-    const dVol = candidate.delta_volatility ?? 0;
-
-    const peakPrefix = dPeak > 0 ? '+' : '';
-    const avgPrefix = dAvg > 0 ? '+' : '';
-    const volPrefix = dVol > 0 ? '+' : '';
-
-    const peakColor = relativeIntensityToColor(dPeak);
-    const avgColor = relativeIntensityToColor(dAvg);
-    const volColor = relativeIntensityToColor(dVol);
-
-    return (
-        `<span style="color:${peakColor}">🔺 ${peakPrefix}${dPeak.toFixed(1)} Peak</span><br>` +
-        `<span style="color:${avgColor}">🌡️ ${avgPrefix}${dAvg.toFixed(1)} Avg</span><br>` +
-        `<span style="color:${volColor}">⚡️ ${volPrefix}${dVol.toFixed(1)} Vol</span><br>` +
-        `<span style="color:rgba(255,255,255,0.85)">⏱️ ${durText}</span><br>` +
-        `<span>${userHtml}</span>`
-    );
+    resetOverlayCards();
+    setSettingsButtonVisible(true);
 }
 
 function updateOverlayButtons(candidates, labels, statMode, onSelectVideo) {
@@ -103,9 +105,24 @@ function updateOverlayButtons(candidates, labels, statMode, onSelectVideo) {
         btn.disabled = false;
         if (thumbImg) {
             thumbImg.style.display = 'block';
-            thumbImg.src = `/site/thumbnails/${candidate.path}.jpg`;
+            thumbImg.src = toThumbnailUrl(candidate.path);
         }
-        statsEl.innerHTML = getStatHtml(candidate, statMode);
+
+        const userStats = getUserStats(candidate.path);
+        const views = userStats?.views ?? candidate.views ?? 0;
+        const likes = userStats?.likes ?? candidate.likes ?? 0;
+
+        statsEl.replaceChildren(
+            createStatBadgesFragment(candidate, {
+                likes,
+                views,
+                mode: statMode,
+                layout: 'multiline',
+                decimals: 1,
+                showLabels: true,
+                spacedIcons: true
+            })
+        );
         btn.onclick = () => onSelectVideo(candidate);
     };
 
@@ -114,55 +131,30 @@ function updateOverlayButtons(candidates, labels, statMode, onSelectVideo) {
     formatBtn('next-higher-btn', candidates.higher);
 }
 
-export async function showNextVideoOverlay({
-    currentVideoRelativePath,
-    playedVideos,
+async function openRecommendationOverlay({
+    title,
+    labels,
+    statMode,
+    idlePrompt,
+    baseExcluded = [],
+    fetchCandidates,
+    waitForCandidatesBeforeOpen = false,
+    autoAdvance = false,
+    showReplay = false,
+    ensureVideoContainer = false,
     onSelectVideo,
     onReplay,
     onCancel
 }) {
-    if (state.isOverlayVisible) return;
-    state.isOverlayVisible = true;
-    if (state.nextVideoTimer) {
-        clearTimeout(state.nextVideoTimer);
-        state.nextVideoTimer = null;
-    }
+    if (!waitForCandidatesBeforeOpen && state.isOverlayVisible) return;
 
     const overlay = document.getElementById('next-video-overlay');
     const timerEl = document.getElementById('next-timer');
     if (!overlay) return;
 
-    const titleEl =
-        document.getElementById('next-overlay-title') ||
-        overlay.querySelector('h3');
-    if (titleEl) titleEl.textContent = 'Up Next';
+    const excludedPaths = new Set(baseExcluded);
 
-    overlay.classList.remove('hidden');
-
-    if (document.fullscreenElement) {
-        document.exitFullscreen()?.catch(() => {});
-    }
-
-    const excludedPaths = new Set(playedVideos);
-
-    async function fetchNextCandidates() {
-        const excludeStr = Array.from(excludedPaths).join(',');
-        try {
-            const resp = await fetch(
-                `/api/recommendations/next?video=${encodeURIComponent(currentVideoRelativePath)}&exclude=${encodeURIComponent(excludeStr)}`
-            );
-            if (resp.ok) {
-                return await resp.json();
-            }
-        } catch (err) {
-            console.error('Failed to fetch next recommendations:', err);
-        }
-        return { lower: null, similar: null, higher: null };
-    }
-
-    let candidates = await fetchNextCandidates();
-
-    function recordCandidates(c) {
+    const recordCandidates = (c) => {
         const paths = [c.lower?.path, c.similar?.path, c.higher?.path].filter(
             Boolean
         );
@@ -170,40 +162,63 @@ export async function showNextVideoOverlay({
             paths.length > 0 && paths.every((p) => excludedPaths.has(p));
         if (allAlreadyExcluded) {
             excludedPaths.clear();
-            playedVideos.forEach((p) => excludedPaths.add(p));
+            for (const p of baseExcluded) {
+                excludedPaths.add(p);
+            }
         }
         paths.forEach((p) => excludedPaths.add(p));
+    };
+
+    const prepareOverlayUi = () => {
+        state.isOverlayVisible = true;
+        clearCountdownTimer();
+
+        const titleEl =
+            document.getElementById('next-overlay-title') ||
+            overlay.querySelector('h3');
+        if (titleEl) titleEl.textContent = title;
+        if (timerEl) timerEl.textContent = 'Loading recommendations...';
+
+        resetOverlayCards(labels, showReplay);
+        overlay.classList.remove('hidden');
+        if (ensureVideoContainer) {
+            document
+                .getElementById('video-container')
+                ?.classList.remove('hidden');
+        }
+
+        if (document.fullscreenElement) {
+            document.exitFullscreen()?.catch(() => {});
+        }
+    };
+
+    let candidates;
+    if (waitForCandidatesBeforeOpen) {
+        candidates = await fetchCandidates(excludedPaths);
+        if (!hasAnyCandidate(candidates)) return;
+        prepareOverlayUi();
+    } else {
+        prepareOverlayUi();
+        candidates = await fetchCandidates(excludedPaths);
+        if (!state.isOverlayVisible) return;
     }
 
     recordCandidates(candidates);
+    updateOverlayButtons(candidates, labels, statMode, onSelectVideo);
 
-    updateOverlayButtons(
-        candidates,
-        ['Lower', 'Similar', 'Higher'],
-        'relative',
-        onSelectVideo
-    );
-
-    let currentFallback =
-        candidates.similar || candidates.higher || candidates.lower;
-    let timeLeft = 6;
-
-    function startTimer() {
-        if (state.nextVideoTimer) {
-            clearTimeout(state.nextVideoTimer);
-            state.nextVideoTimer = null;
-        }
-        timeLeft = 6;
-        currentFallback =
+    const startTimer = () => {
+        clearCountdownTimer();
+        let timeLeft = 6;
+        const fallbackCandidate =
             candidates.similar || candidates.higher || candidates.lower;
 
         const tick = () => {
             if (!state.isOverlayVisible) return;
             if (timerEl) {
-                timerEl.innerHTML = `Starting random video in ${timeLeft}s...`;
+                timerEl.textContent = `Starting random video in ${timeLeft}s...`;
             }
             if (timeLeft <= 0) {
-                if (currentFallback) onSelectVideo(currentFallback);
+                if (fallbackCandidate) onSelectVideo(fallbackCandidate);
                 else hideNextVideoOverlay();
                 return;
             }
@@ -211,7 +226,7 @@ export async function showNextVideoOverlay({
             state.nextVideoTimer = setTimeout(tick, 1000);
         };
         tick();
-    }
+    };
 
     const rerollBtn = document.getElementById('next-reroll-btn');
     if (rerollBtn) {
@@ -221,27 +236,21 @@ export async function showNextVideoOverlay({
         rerollBtn.onclick = async () => {
             rerollBtn.disabled = true;
             rerollBtn.textContent = '🎲 Rerolling...';
-            if (state.nextVideoTimer) {
-                clearTimeout(state.nextVideoTimer);
-                state.nextVideoTimer = null;
-            }
+            clearCountdownTimer();
             if (timerEl) {
                 timerEl.textContent = 'Finding new recommendations...';
             }
 
             try {
-                const newCandidates = await fetchNextCandidates();
-                if (
-                    newCandidates.lower ||
-                    newCandidates.similar ||
-                    newCandidates.higher
-                ) {
+                const newCandidates = await fetchCandidates(excludedPaths);
+                if (!state.isOverlayVisible) return;
+                if (hasAnyCandidate(newCandidates)) {
                     candidates = newCandidates;
                     recordCandidates(candidates);
                     updateOverlayButtons(
                         candidates,
-                        ['Lower', 'Similar', 'Higher'],
-                        'relative',
+                        labels,
+                        statMode,
                         onSelectVideo
                     );
                 }
@@ -249,7 +258,11 @@ export async function showNextVideoOverlay({
                 rerollBtn.disabled = false;
                 rerollBtn.textContent = '🎲 Reroll';
                 if (state.isOverlayVisible) {
-                    startTimer();
+                    if (autoAdvance) {
+                        startTimer();
+                    } else if (timerEl) {
+                        timerEl.textContent = idlePrompt;
+                    }
                 }
             }
         };
@@ -257,11 +270,13 @@ export async function showNextVideoOverlay({
 
     const replayBtn = document.getElementById('next-replay-btn');
     if (replayBtn) {
-        replayBtn.style.display = 'inline-block';
-        replayBtn.onclick = () => {
-            hideNextVideoOverlay();
-            onReplay?.();
-        };
+        replayBtn.style.display = showReplay ? 'inline-block' : 'none';
+        replayBtn.onclick = showReplay
+            ? () => {
+                  hideNextVideoOverlay();
+                  onReplay?.();
+              }
+            : null;
     }
 
     const cancelBtn = document.getElementById('next-cancel-btn');
@@ -272,133 +287,67 @@ export async function showNextVideoOverlay({
         };
     }
 
-    startTimer();
+    if (autoAdvance) {
+        startTimer();
+    } else if (timerEl) {
+        timerEl.textContent = idlePrompt;
+    }
+}
+
+export async function showNextVideoOverlay({
+    currentVideoRelativePath,
+    playedVideos,
+    autoAdvance = true,
+    onSelectVideo,
+    onReplay,
+    onCancel
+}) {
+    await openRecommendationOverlay({
+        title: 'Up Next',
+        labels: ['Lower', 'Similar', 'Higher'],
+        statMode: 'relative',
+        idlePrompt: 'Select a video to play...',
+        baseExcluded: playedVideos,
+        waitForCandidatesBeforeOpen: false,
+        autoAdvance,
+        showReplay: true,
+        ensureVideoContainer: false,
+        onSelectVideo,
+        onReplay,
+        onCancel,
+        fetchCandidates: async (excludedPaths) => {
+            const excludeStr = Array.from(excludedPaths).join(',');
+            try {
+                const resp = await fetch(
+                    `/api/recommendations/next?video=${encodeURIComponent(currentVideoRelativePath)}&exclude=${encodeURIComponent(excludeStr)}`
+                );
+                if (resp.ok) {
+                    return await resp.json();
+                }
+            } catch (err) {
+                console.error('Failed to fetch next recommendations:', err);
+            }
+            return { lower: null, similar: null, higher: null };
+        }
+    });
 }
 
 export async function showFolderStartOverlay(
     folderPath,
     { onSelectVideo, onCancel }
 ) {
-    const excludedPaths = new Set();
-
-    async function fetchFolderCandidates() {
-        const excludeStr = Array.from(excludedPaths).join(',');
-        try {
-            const resp = await fetch(
-                `/api/recommendations/folder-start?folder=${encodeURIComponent(folderPath)}&exclude=${encodeURIComponent(excludeStr)}`
-            );
-            if (resp.ok) {
-                return await resp.json();
-            }
-        } catch (err) {
-            console.error('Failed to fetch folder start recommendations:', err);
-        }
-        return { low: null, med: null, high: null };
-    }
-
-    let candidates = await fetchFolderCandidates();
-
-    if (!candidates.low && !candidates.med && !candidates.high) return;
-
-    function recordFolderCandidates(c) {
-        const paths = [c.low?.path, c.med?.path, c.high?.path].filter(Boolean);
-        const allAlreadyExcluded =
-            paths.length > 0 && paths.every((p) => excludedPaths.has(p));
-        if (allAlreadyExcluded) {
-            excludedPaths.clear();
-        }
-        paths.forEach((p) => excludedPaths.add(p));
-    }
-
-    recordFolderCandidates(candidates);
-
-    state.isOverlayVisible = true;
-    if (state.nextVideoTimer) {
-        clearTimeout(state.nextVideoTimer);
-        state.nextVideoTimer = null;
-    }
-
-    const overlay = document.getElementById('next-video-overlay');
-    if (!overlay) return;
-
-    const titleEl =
-        document.getElementById('next-overlay-title') ||
-        overlay.querySelector('h3');
-    if (titleEl) titleEl.textContent = 'Select Starting Video';
-
-    overlay.classList.remove('hidden');
-    document.getElementById('video-container')?.classList.remove('hidden');
-
-    if (document.fullscreenElement) {
-        document.exitFullscreen()?.catch(() => {});
-    }
-
-    updateOverlayButtons(
-        {
-            lower: candidates.low,
-            similar: candidates.med,
-            higher: candidates.high
-        },
-        ['Low', 'Medium', 'High'],
-        'absolute',
-        onSelectVideo
-    );
-
-    const timerEl = document.getElementById('next-timer');
-    if (timerEl) {
-        timerEl.innerHTML = 'Select a starting intensity to begin...';
-    }
-
-    const rerollBtn = document.getElementById('next-reroll-btn');
-    if (rerollBtn) {
-        rerollBtn.style.display = 'inline-block';
-        rerollBtn.disabled = false;
-        rerollBtn.textContent = '🎲 Reroll';
-        rerollBtn.onclick = async () => {
-            rerollBtn.disabled = true;
-            rerollBtn.textContent = '🎲 Rerolling...';
-            if (timerEl) {
-                timerEl.textContent = 'Finding new recommendations...';
-            }
-
-            try {
-                const newCandidates = await fetchFolderCandidates();
-                if (
-                    newCandidates.low ||
-                    newCandidates.med ||
-                    newCandidates.high
-                ) {
-                    candidates = newCandidates;
-                    recordFolderCandidates(candidates);
-                    updateOverlayButtons(
-                        {
-                            lower: candidates.low,
-                            similar: candidates.med,
-                            higher: candidates.high
-                        },
-                        ['Low', 'Medium', 'High'],
-                        'absolute',
-                        onSelectVideo
-                    );
-                }
-            } finally {
-                rerollBtn.disabled = false;
-                rerollBtn.textContent = '🎲 Reroll';
-                if (timerEl && state.isOverlayVisible) {
-                    timerEl.innerHTML =
-                        'Select a starting intensity to begin...';
-                }
-            }
-        };
-    }
-
-    const replayBtn = document.getElementById('next-replay-btn');
-    if (replayBtn) replayBtn.style.display = 'none';
-
-    const cancelBtn = document.getElementById('next-cancel-btn');
-    if (cancelBtn) {
-        cancelBtn.onclick = () => {
-            hideNextVideoOverlay();
+    await openRecommendationOverlay({
+        title: 'Select Starting Video',
+        labels: ['Low', 'Medium', 'High'],
+        statMode: 'absolute',
+        idlePrompt: 'Select a starting intensity to begin...',
+        baseExcluded: [],
+        waitForCandidatesBeforeOpen: true,
+        autoAdvance: false,
+        showReplay: false,
+        ensureVideoContainer: true,
+        onSelectVideo,
+        onCancel: () => {
             const activeVideo = document.querySelector('#video-player video');
             if (!activeVideo?.src) {
                 document
@@ -406,6 +355,28 @@ export async function showFolderStartOverlay(
                     ?.classList.add('hidden');
             }
             onCancel?.();
-        };
-    }
+        },
+        fetchCandidates: async (excludedPaths) => {
+            const excludeStr = Array.from(excludedPaths).join(',');
+            try {
+                const resp = await fetch(
+                    `/api/recommendations/folder-start?folder=${encodeURIComponent(folderPath)}&exclude=${encodeURIComponent(excludeStr)}`
+                );
+                if (resp.ok) {
+                    const data = await resp.json();
+                    return {
+                        lower: data.low,
+                        similar: data.med,
+                        higher: data.high
+                    };
+                }
+            } catch (err) {
+                console.error(
+                    'Failed to fetch folder start recommendations:',
+                    err
+                );
+            }
+            return { lower: null, similar: null, higher: null };
+        }
+    });
 }

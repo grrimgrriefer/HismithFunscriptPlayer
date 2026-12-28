@@ -26,7 +26,10 @@ pub fn generate_funscript_actions_from_taps(taps: &[u64]) -> Vec<Action> {
         last = t;
     }
 
-    actions.push(Action { at: last + 500, pos: 0.0 });
+    actions.push(Action {
+        at: last + 500,
+        pos: 0.0,
+    });
     if actions.first().map_or(false, |a| a.at > 0) {
         actions.insert(0, Action { at: 0, pos: 0.0 });
     }
@@ -65,71 +68,104 @@ pub fn merge_same_position_runs(actions: &mut Vec<Action>, max_gap_ms: u64) {
     *actions = result;
 }
 
-pub fn double_beat_actions(actions: &[Action]) -> Vec<Action> {
+fn pos_differs(a: &Action, b: &Action) -> bool {
+    (a.pos - b.pos).abs() > f64::EPSILON
+}
+
+/// Splits `actions` into contiguous active runs (where adjacent points change position)
+/// while preserving stationary/pause points in place.
+fn process_runs<F>(actions: &[Action], mut on_active_run: F) -> Vec<Action>
+where
+    F: FnMut(&[Action], &mut Vec<Action>),
+{
     if actions.len() < 2 {
         return actions.to_vec();
     }
 
-    let mut result = Vec::with_capacity(actions.len() * 2);
+    let mut result = Vec::with_capacity(actions.len());
+    let mut i = 0;
 
-    for i in 0..actions.len() - 1 {
-        let a = &actions[i];
-        let b = &actions[i + 1];
-        let start_pos_idx = i & !1;
-        let mid_pos_idx = i | 1;
-
-        result.push(Action {
-            at: a.at,
-            pos: actions[start_pos_idx].pos,
-        });
-
-        result.push(Action {
-            at: a.at + b.at.saturating_sub(a.at) / 2,
-            pos: actions[mid_pos_idx].pos,
-        });
+    while i < actions.len() {
+        if i + 1 < actions.len() && pos_differs(&actions[i], &actions[i + 1]) {
+            let start = i;
+            let mut end = i + 1;
+            while end + 1 < actions.len() && pos_differs(&actions[end], &actions[end + 1]) {
+                end += 1;
+            }
+            on_active_run(&actions[start..=end], &mut result);
+            i = end + 1;
+        } else {
+            result.push(actions[i].clone());
+            i += 1;
+        }
     }
-
-    let last_idx = actions.len() - 1;
-    result.push(Action {
-        at: actions[last_idx].at,
-        pos: actions[last_idx & !1].pos,
-    });
 
     merge_same_position_runs(&mut result, 2);
     result
 }
 
-/// Subsamples funscript actions by taking every `step`-th timestamp while assigning sequential position values.
+pub fn double_beat_actions(actions: &[Action]) -> Vec<Action> {
+    process_runs(actions, |run, result| {
+        let base_pos = run[0].pos;
+        let peak_pos = run[1].pos;
+
+        // Ramp into the first peak on the second half of the lead-in segment
+        let first_mid = run[0].at + run[1].at.saturating_sub(run[0].at) / 2;
+        result.push(Action {
+            at: run[0].at,
+            pos: base_pos,
+        });
+        result.push(Action {
+            at: first_mid,
+            pos: base_pos,
+        });
+
+        // Each subsequent segment executes a full cycle (peak -> base)
+        for seg in run[1..].windows(2) {
+            let a = &seg[0];
+            let b = &seg[1];
+            let mid = a.at + b.at.saturating_sub(a.at) / 2;
+
+            result.push(Action {
+                at: a.at,
+                pos: peak_pos,
+            });
+            result.push(Action {
+                at: mid,
+                pos: base_pos,
+            });
+        }
+
+        result.push(run.last().unwrap().clone());
+    })
+}
+
+/// Subsamples active runs by taking every `step`-th interior transition point while
+/// alternating positions and keeping run start/end pause boundaries anchored.
 pub fn subsample_beat_actions(actions: &[Action], step: usize) -> Vec<Action> {
     if actions.len() < 2 || step <= 1 {
         return actions.to_vec();
     }
 
-    let mut result = Vec::with_capacity(actions.len() / step + 2);
-    let mut pos_idx = 0;
+    process_runs(actions, |run, result| {
+        let base_pos = run[0].pos;
+        let peak_pos = run[1].pos;
 
-    for i in (0..actions.len()).step_by(step) {
-        if pos_idx < actions.len() {
+        result.push(run[0].clone());
+
+        let mut use_peak = true;
+        let mut idx = 1;
+        while idx < run.len() - 1 {
             result.push(Action {
-                at: actions[i].at,
-                pos: actions[pos_idx].pos,
+                at: run[idx].at,
+                pos: if use_peak { peak_pos } else { base_pos },
             });
-            pos_idx += 1;
+            use_peak = !use_peak;
+            idx += step;
         }
-    }
 
-    let end_time = actions.last().unwrap().at;
-    if let Some(last) = result.last().cloned() {
-        if last.at < end_time {
-            result.push(Action {
-                at: end_time,
-                pos: last.pos,
-            });
-        }
-    }
-
-    merge_same_position_runs(&mut result, 2);
-    result
+        result.push(run.last().unwrap().clone());
+    })
 }
 
 pub fn half_beat_actions(actions: &[Action]) -> Vec<Action> {

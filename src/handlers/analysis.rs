@@ -1,15 +1,36 @@
 // src/handlers/analysis.rs
 
-//! Analysis handlers for checking video/funscript duration gaps and funscript volatility.
-//! TODO: get this in the front end (maybe button in settings menu?)
+//! Analysis handlers for checking video/funscript duration gaps.
+//! Uses bounded `ffprobe` concurrency, per-process timeouts, metadata-keyed caching,
+//! and request coalescing so repeated or concurrent loads do not exhaust CPU/I/O.
 
-use crate::AppConfig;
-use crate::funscript::structs::FunscriptData;
+use crate::funscript_repository::FunscriptRepository;
+use crate::utils;
 use actix_web::{HttpResponse, Responder, web};
-use std::path::Path;
+use futures::stream::{self, StreamExt};
+use log::warn;
+use once_cell::sync::Lazy;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, UNIX_EPOCH};
+use tokio::fs;
+use tokio::sync::{Mutex, RwLock, Semaphore};
 use walkdir::WalkDir;
 
-// ── Duration Analysis ──────────────────────────────────────────────────
+const MAX_CONCURRENT_FFPROBE: usize = 4;
+const FFPROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Copy)]
+struct CachedVideoDuration {
+    file_size: u64,
+    modified: Option<(u64, u32)>,
+    duration_sec: u64,
+}
+
+static ANALYSIS_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
+static FFPROBE_SEMAPHORE: Lazy<Semaphore> = Lazy::new(|| Semaphore::new(MAX_CONCURRENT_FFPROBE));
+static VIDEO_DURATION_CACHE: Lazy<RwLock<HashMap<PathBuf, CachedVideoDuration>>> =
+    Lazy::new(|| RwLock::new(HashMap::new()));
 
 struct DurationResult {
     filename: String,
@@ -18,20 +39,55 @@ struct DurationResult {
     delta: i64,
 }
 
+fn extract_metadata_key(meta: &std::fs::Metadata) -> (u64, Option<(u64, u32)>) {
+    let size = meta.len();
+    let mtime = meta.modified().ok().and_then(|t| {
+        t.duration_since(UNIX_EPOCH)
+            .ok()
+            .map(|d| (d.as_secs(), d.subsec_nanos()))
+    });
+    (size, mtime)
+}
+
 async fn get_video_duration_ffprobe(video_path: &Path) -> Option<u64> {
-    let output = tokio::process::Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-show_entries",
-            "format=duration",
-            "-of",
-            "default=noprint_wrappers=1:nokey=1",
-            video_path.to_str()?,
-        ])
-        .output()
-        .await
-        .ok()?;
+    let meta = fs::metadata(video_path).await.ok()?;
+    let (file_size, modified) = extract_metadata_key(&meta);
+
+    if modified.is_some() {
+        let guard = VIDEO_DURATION_CACHE.read().await;
+        if let Some(cached) = guard.get(video_path) {
+            if cached.file_size == file_size && cached.modified == modified {
+                return Some(cached.duration_sec);
+            }
+        }
+    }
+
+    let _permit = FFPROBE_SEMAPHORE.acquire().await.ok()?;
+
+    let path_str = video_path.to_str()?;
+    let mut cmd = tokio::process::Command::new("ffprobe");
+    cmd.args([
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration",
+        "-of",
+        "default=noprint_wrappers=1:nokey=1",
+        path_str,
+    ])
+    .kill_on_drop(true);
+
+    let output = match tokio::time::timeout(FFPROBE_TIMEOUT, cmd.output()).await {
+        Ok(Ok(out)) => out,
+        Ok(Err(e)) => {
+            warn!("Failed to execute ffprobe for {:?}: {}", video_path, e);
+            return None;
+        }
+        Err(_) => {
+            warn!("ffprobe timed out for {:?}", video_path);
+            return None;
+        }
+    };
 
     if !output.status.success() {
         return None;
@@ -39,87 +95,97 @@ async fn get_video_duration_ffprobe(video_path: &Path) -> Option<u64> {
 
     let stdout_str = std::str::from_utf8(&output.stdout).ok()?.trim();
     let seconds_f64 = stdout_str.parse::<f64>().ok()?;
-    Some(seconds_f64.round() as u64)
-}
-
-fn get_script_duration_sec(script_path: &Path) -> Option<u64> {
-    let content = std::fs::read_to_string(script_path).ok()?;
-    let data: FunscriptData = serde_json::from_str(&content).ok()?;
-    let last_action = data.actions.last()?;
-    Some(last_action.at / 1000)
-}
-
-pub async fn handle_check_durations(config: web::Data<AppConfig>) -> impl Responder {
-    let video_dir = &config.video_share_path;
-    let funscript_dir = &config.funscript_share_path;
-
-    let video_extensions = ["mp4", "mkv", "avi", "mov"];
-    let mut results = Vec::new();
-
-    let walker = WalkDir::new(video_dir)
-        .into_iter()
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().is_file());
-
-    for entry in walker {
-        let path = entry.path();
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_lowercase();
-
-        if !video_extensions.contains(&ext.as_str()) {
-            continue;
-        }
-
-        let rel_path = match path.strip_prefix(video_dir) {
-            Ok(p) => p,
-            Err(_) => continue,
-        };
-
-        let funscript_path = funscript_dir
-            .join(rel_path)
-            .with_extension("funscript");
-
-        if !funscript_path.exists() {
-            continue;
-        }
-
-        let v_sec = match get_video_duration_ffprobe(path).await {
-            Some(s) => s,
-            None => continue,
-        };
-
-        let s_sec = match get_script_duration_sec(&funscript_path) {
-            Some(s) => s,
-            None => continue,
-        };
-
-        let filename = path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
-
-        let delta = v_sec as i64 - s_sec as i64;
-        results.push(DurationResult {
-            filename,
-            video_sec: v_sec,
-            script_sec: s_sec,
-            delta,
-        });
+    if !seconds_f64.is_finite() || seconds_f64 < 0.0 {
+        return None;
     }
+    let duration_sec = seconds_f64.round() as u64;
+
+    if modified.is_some() {
+        let mut guard = VIDEO_DURATION_CACHE.write().await;
+        guard.insert(
+            video_path.to_path_buf(),
+            CachedVideoDuration {
+                file_size,
+                modified,
+                duration_sec,
+            },
+        );
+    }
+
+    Some(duration_sec)
+}
+
+pub async fn handle_check_durations(repo: web::Data<FunscriptRepository>) -> impl Responder {
+    let _scan_guard = ANALYSIS_LOCK.lock().await;
+
+    let cache = repo.get_cache_lenient().await.unwrap_or_default();
+    let video_dir = repo.video_base().to_path_buf();
+
+    let video_entries = tokio::task::spawn_blocking(move || {
+        WalkDir::new(&video_dir)
+            .into_iter()
+            .filter_entry(|e| e.depth() == 0 || !e.file_name().to_string_lossy().starts_with('.'))
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_file())
+            .filter_map(|entry| {
+                let path = entry.into_path();
+                if !utils::is_allowed_video_path(&path) {
+                    return None;
+                }
+                let rel_path = path.strip_prefix(&video_dir).ok()?.to_path_buf();
+                Some((path, rel_path))
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .unwrap_or_default();
+
+    {
+        let existing_paths: HashSet<PathBuf> =
+            video_entries.iter().map(|(p, _)| p.clone()).collect();
+        let mut guard = VIDEO_DURATION_CACHE.write().await;
+        guard.retain(|p, _| existing_paths.contains(p));
+    }
+
+    let repo_ref = repo.get_ref();
+    let cache_ref = &cache;
+
+    let mut results: Vec<DurationResult> = stream::iter(video_entries)
+        .map(|(path, rel_path)| async move {
+            let s_sec = repo_ref.get_script_duration_sec(&rel_path, cache_ref).await?;
+            let v_sec = get_video_duration_ffprobe(&path).await?;
+            let filename = rel_path.to_string_lossy().to_string();
+            let delta = v_sec as i64 - s_sec as i64;
+            Some(DurationResult {
+                filename,
+                video_sec: v_sec,
+                script_sec: s_sec,
+                delta,
+            })
+        })
+        .buffer_unordered(MAX_CONCURRENT_FFPROBE)
+        .filter_map(|res| async move { res })
+        .collect()
+        .await;
 
     results.sort_by(|a, b| b.delta.cmp(&a.delta));
 
     let mut rows_html = String::new();
     for item in &results {
+        let delta_text = if item.delta > 0 {
+            format!("{}s shorter", item.delta)
+        } else if item.delta < 0 {
+            format!("{}s longer", item.delta.unsigned_abs())
+        } else {
+            "0s (exact match)".to_string()
+        };
+
         rows_html.push_str(&format!(
-            "<tr><td>{}</td><td>{}s</td><td>{}s</td><td><strong>{}s shorter</strong></td></tr>",
+            "<tr><td>{}</td><td>{}s</td><td>{}s</td><td><strong>{}</strong></td></tr>",
             html_escape(&item.filename),
             item.video_sec,
             item.script_sec,
-            item.delta
+            delta_text
         ));
     }
 
@@ -155,7 +221,9 @@ pub async fn handle_check_durations(config: web::Data<AppConfig>) -> impl Respon
         rows = rows_html
     );
 
-    HttpResponse::Ok().content_type("text/html; charset=utf-8").body(html)
+    HttpResponse::Ok()
+        .content_type("text/html; charset=utf-8")
+        .body(html)
 }
 
 fn html_escape(input: &str) -> String {

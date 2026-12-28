@@ -2147,3 +2147,34 @@ button,
     user-select: none;
     -webkit-user-select: none;
 }
+
+#settings-button {
+    right: 10px;
+    display: block;
+}
+
+#like-button {
+    right: 110px;
+}
+
+.calibration-links-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+}
+
+.mobile-calibration-link {
+    color: #90ee90;
+    text-decoration: none;
+}
+
+.calibration-mobile-hint {
+    display: block;
+    margin-top: 4px;
+    color: #87cefa;
+}
+
+.directory-error {
+    color: red;
+    padding: 10px;
+}

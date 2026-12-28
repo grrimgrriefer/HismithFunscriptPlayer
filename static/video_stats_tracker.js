@@ -1,77 +1,88 @@
 // static/video_stats_tracker.js
 
 import { getFunscriptDuration } from './funscript_handler.js';
+import { formatVideoTitle } from './utils.js';
 import {
     showTemporaryOverlayMessage,
     showAutoLikeToast,
     markAutoLikeToastPrevious
 } from './utils_ui.js';
-import { getNodeByPath } from './directory_tree.js';
+import {
+    getNodeByPath,
+    getUserStats,
+    setNodeUserStats,
+    getCurrentVideoPath,
+    setCurrentVideoPath,
+    hasLikedVideo,
+    markVideoLiked,
+    unmarkVideoLiked,
+    emitLikeButtonState
+} from './player_store.js';
 
 const state = {
-    currentVideoRelativePath: null,
-    playedVideos: new Set(),
-    likedVideos: new Set(),
     viewRecorded: false,
     autoLikeRecorded: false,
     actualPlayTimeMs: 0,
     lastPlayTick: null
 };
 
-export function getPlayedVideos() {
-    return state.playedVideos;
-}
-
-export function getCurrentVideoRelativePath() {
-    return state.currentVideoRelativePath;
-}
-
 export function initVideoStats(relativePath) {
     markAutoLikeToastPrevious(relativePath);
 
-    state.currentVideoRelativePath = relativePath;
-    state.playedVideos.add(relativePath);
+    setCurrentVideoPath(relativePath);
     state.viewRecorded = false;
     state.actualPlayTimeMs = 0;
     state.lastPlayTick = null;
 
-    if (typeof window !== 'undefined') {
-        window.dispatchEvent(
-            new CustomEvent('video-played', { detail: { path: relativePath } })
-        );
-    }
-
-    const alreadyLikedThisSession = state.likedVideos.has(relativePath);
+    const alreadyLikedThisSession = hasLikedVideo(relativePath);
     state.autoLikeRecorded = alreadyLikedThisSession;
 
-    const likeBtn = document.getElementById('like-button');
-    if (!likeBtn) return;
+    const currentLikes = getUserStats(relativePath)?.likes ?? 0;
+    emitLikeButtonState({
+        visible: true,
+        likes: currentLikes,
+        disabled: alreadyLikedThisSession,
+        title: alreadyLikedThisSession
+            ? 'Already liked this session'
+            : 'Like Video'
+    });
+}
 
-    likeBtn.style.display = 'block';
-    likeBtn.style.right = '110px';
+export async function likeCurrentVideo() {
+    const relativePath = getCurrentVideoPath();
+    if (!relativePath) return;
 
-    const currentNode = getNodeByPath(relativePath);
-    const currentLikes = currentNode?.user_stats?.likes ?? 0;
-    likeBtn.textContent = `❤️ ${currentLikes}`;
-    likeBtn.disabled = alreadyLikedThisSession;
-    likeBtn.title = alreadyLikedThisSession
-        ? 'Already liked this session'
-        : 'Like Video';
+    if (hasLikedVideo(relativePath)) {
+        showTemporaryOverlayMessage('Already liked this session!', 1000);
+        return;
+    }
 
-    likeBtn.onclick = async () => {
-        if (state.likedVideos.has(relativePath)) {
-            showTemporaryOverlayMessage('Already liked this session!', 1000);
-            return;
-        }
+    const currentLikes = getUserStats(relativePath)?.likes ?? 0;
+    emitLikeButtonState({
+        visible: true,
+        likes: currentLikes,
+        disabled: true,
+        title: 'Like Video'
+    });
 
+    const updated = await recordLike(relativePath);
+    if (updated) {
         state.autoLikeRecorded = true;
-        likeBtn.disabled = true;
-
-        const updated = await recordLike(relativePath);
-        if (updated) {
-            showTemporaryOverlayMessage(`Liked ❤️ (${updated.likes})`, 1000);
+        showTemporaryOverlayMessage(`Liked ❤️ (${updated.likes})`, 1000);
+    } else {
+        if (getCurrentVideoPath() === relativePath) {
+            emitLikeButtonState({
+                visible: true,
+                likes: getUserStats(relativePath)?.likes ?? 0,
+                disabled: false,
+                title: 'Like Video'
+            });
         }
-    };
+        showTemporaryOverlayMessage(
+            'Failed to save like (server storage may be read-only).',
+            2500
+        );
+    }
 }
 
 export function trackPlayTick(videoElement) {
@@ -80,10 +91,7 @@ export function trackPlayTick(videoElement) {
         const dt = Math.min(now - state.lastPlayTick, 250);
         if (!videoElement.paused && !videoElement.seeking) {
             state.actualPlayTimeMs += dt;
-            checkAndTriggerAutoLike(
-                videoElement,
-                state.currentVideoRelativePath
-            );
+            checkAndTriggerAutoLike(videoElement, getCurrentVideoPath());
         }
     }
     state.lastPlayTick = now;
@@ -102,17 +110,30 @@ export function recordView(relativePath) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ video_path: relativePath })
     })
-        .then((res) => res.json())
-        .then((updated) => {
-            const node = getNodeByPath(relativePath);
-            if (node) node.user_stats = updated;
+        .then(async (res) => {
+            if (!res.ok) {
+                const msg = await res.text().catch(() => '');
+                throw new Error(msg || `HTTP ${res.status}`);
+            }
+            return res.json();
         })
-        .catch((err) => console.error('Failed to record view', err));
+        .then((updated) => {
+            setNodeUserStats(relativePath, updated);
+        })
+        .catch((err) => {
+            if (getCurrentVideoPath() === relativePath) {
+                state.viewRecorded = false;
+            }
+            console.error('Failed to record view', err);
+            showTemporaryOverlayMessage(
+                'Failed to save view stat (server storage may be read-only).',
+                2500
+            );
+        });
 }
 
 export async function recordLike(relativePath) {
-    if (!relativePath || state.likedVideos.has(relativePath)) return null;
-    state.likedVideos.add(relativePath);
+    if (!relativePath || hasLikedVideo(relativePath)) return null;
 
     try {
         const res = await fetch('/api/video-stats/like', {
@@ -120,28 +141,32 @@ export async function recordLike(relativePath) {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ video_path: relativePath })
         });
-        if (res.ok) {
-            const updated = await res.json();
-            const node = getNodeByPath(relativePath);
-            if (node) node.user_stats = updated;
-
-            const likeBtn = document.getElementById('like-button');
-            if (likeBtn && state.currentVideoRelativePath === relativePath) {
-                likeBtn.textContent = `❤️ ${updated.likes}`;
-                likeBtn.disabled = true;
-                likeBtn.title = 'Already liked this session';
-            }
-            return updated;
+        if (!res.ok) {
+            const msg = await res.text().catch(() => '');
+            throw new Error(msg || `HTTP ${res.status}`);
         }
+
+        const updated = await res.json();
+        markVideoLiked(relativePath);
+        setNodeUserStats(relativePath, updated);
+
+        if (getCurrentVideoPath() === relativePath) {
+            emitLikeButtonState({
+                visible: true,
+                likes: updated.likes,
+                disabled: true,
+                title: 'Already liked this session'
+            });
+        }
+        return updated;
     } catch (err) {
         console.error('Failed to record like', err);
+        return null;
     }
-    return null;
 }
 
 export async function recordUnlike(relativePath) {
     if (!relativePath) return null;
-    state.likedVideos.delete(relativePath);
 
     try {
         const res = await fetch('/api/video-stats/unlike', {
@@ -149,42 +174,35 @@ export async function recordUnlike(relativePath) {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ video_path: relativePath })
         });
-        if (res.ok) {
-            const updated = await res.json();
-            const node = getNodeByPath(relativePath);
-            if (node) node.user_stats = updated;
-
-            const likeBtn = document.getElementById('like-button');
-            if (likeBtn && state.currentVideoRelativePath === relativePath) {
-                likeBtn.textContent = `❤️ ${updated.likes}`;
-                likeBtn.disabled = false;
-                likeBtn.title = 'Like Video';
-            }
-            return updated;
+        if (!res.ok) {
+            const msg = await res.text().catch(() => '');
+            throw new Error(msg || `HTTP ${res.status}`);
         }
+
+        const updated = await res.json();
+        unmarkVideoLiked(relativePath);
+        setNodeUserStats(relativePath, updated);
+
+        if (getCurrentVideoPath() === relativePath) {
+            emitLikeButtonState({
+                visible: true,
+                likes: updated.likes,
+                disabled: false,
+                title: 'Like Video'
+            });
+        }
+        return updated;
     } catch (err) {
         console.error('Failed to record unlike', err);
+        return null;
     }
-
-    const node = getNodeByPath(relativePath);
-    if (node?.user_stats && node.user_stats.likes > 0) {
-        node.user_stats.likes -= 1;
-    }
-    const currentLikes = node?.user_stats?.likes ?? 0;
-    const likeBtn = document.getElementById('like-button');
-    if (likeBtn && state.currentVideoRelativePath === relativePath) {
-        likeBtn.textContent = `❤️ ${currentLikes}`;
-        likeBtn.disabled = false;
-        likeBtn.title = 'Like Video';
-    }
-    return { likes: currentLikes };
 }
 
 export function checkAndTriggerAutoLike(videoElement, relativePath) {
     if (
         state.autoLikeRecorded ||
         !relativePath ||
-        state.likedVideos.has(relativePath)
+        hasLikedVideo(relativePath)
     ) {
         return;
     }
@@ -207,12 +225,7 @@ export function checkAndTriggerAutoLike(videoElement, relativePath) {
         state.autoLikeRecorded = true;
         const targetPath = relativePath;
         const node = getNodeByPath(targetPath);
-        const videoTitle =
-            node?.name?.replace(/\.[^/.]+$/, '') ||
-            targetPath
-                .split('/')
-                .pop()
-                .replace(/\.[^/.]+$/, '');
+        const videoTitle = formatVideoTitle(targetPath, node?.name);
 
         recordLike(targetPath).then((updated) => {
             if (updated) {
@@ -222,9 +235,21 @@ export function checkAndTriggerAutoLike(videoElement, relativePath) {
                     videoTitle,
                     durationMs: 10000,
                     onUndo: async () => {
-                        await recordUnlike(targetPath);
+                        const result = await recordUnlike(targetPath);
+                        if (!result) {
+                            throw new Error('Failed to undo like');
+                        }
                     }
                 });
+
+                if (getCurrentVideoPath() !== targetPath) {
+                    markAutoLikeToastPrevious(getCurrentVideoPath());
+                }
+            } else {
+                showTemporaryOverlayMessage(
+                    'Failed to save auto-like (server storage may be read-only).',
+                    2500
+                );
             }
         });
     }

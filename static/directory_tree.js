@@ -1,48 +1,23 @@
 // static/directory_tree.js
 
-import { playVideo, showFolderStartOverlay } from './video_player.js';
+import { toVideoUrl, toFunscriptUrl } from './utils.js';
+import { createStatBadgesFragment } from './utils_ui.js';
 import {
-    toVideoUrl,
-    toFunscriptUrl,
-    intensityToColor,
-    volatilityToColor,
-    formatDuration
-} from './utils.js';
-import {
-    getPlayedVideos,
-    getCurrentVideoRelativePath
-} from './video_stats_tracker.js';
+    STORE_EVENTS,
+    normalizePath,
+    indexTree,
+    updateAllUserStats,
+    getCurrentVideoPath,
+    hasPlayedVideo,
+    requestPlayVideo,
+    requestFolderStart
+} from './player_store.js';
 
-// ── Flat Tree Map (O(1) Lookups) & State ───────────────────────────────
+// ── Local Tree UI State ────────────────────────────────────────────────
 
-const nodeMap = new Map();
 let currentRootData = null;
 let currentContainer = null;
 let currentSortKey = 'peak';
-
-const normalizePath = (p) => (p ? p.replace(/^\/+|\/+$/g, '') : '');
-
-function indexTree(root) {
-    nodeMap.clear();
-    if (!root) return;
-
-    function traverse(node) {
-        if (node.path !== undefined) {
-            nodeMap.set(normalizePath(node.path), node);
-        }
-        if (node.children) {
-            for (const child of node.children) {
-                traverse(child);
-            }
-        }
-    }
-    traverse(root);
-}
-
-export function getNodeByPath(path) {
-    if (!path) return null;
-    return nodeMap.get(normalizePath(path)) || null;
-}
 
 function ensureParentFoldersOpen(path, openFolders) {
     if (!path) return;
@@ -55,18 +30,6 @@ function ensureParentFoldersOpen(path, openFolders) {
     }
 }
 
-export function updateTreeUserStats(statsMap) {
-    if (!statsMap) return;
-    for (const [normPath, node] of nodeMap.entries()) {
-        if (!node.is_dir) {
-            const s = statsMap[node.path] || statsMap[normPath];
-            if (s) {
-                node.user_stats = s;
-            }
-        }
-    }
-}
-
 // ── Active Video DOM Synchronization ───────────────────────────────────
 
 function updateDirectoryActiveStates() {
@@ -74,8 +37,7 @@ function updateDirectoryActiveStates() {
         currentContainer || document.getElementById('directory-tree');
     if (!container) return;
 
-    const currentPath = getCurrentVideoRelativePath();
-    const playedVideos = getPlayedVideos();
+    const currentPath = getCurrentVideoPath();
     const normCurrent = currentPath ? normalizePath(currentPath) : null;
 
     const items = container.querySelectorAll('li[data-path]');
@@ -83,9 +45,7 @@ function updateDirectoryActiveStates() {
         const p = li.getAttribute('data-path');
         const normP = normalizePath(p);
         const isCurrent = normCurrent !== null && normP === normCurrent;
-        const isWatched =
-            (playedVideos && playedVideos.has(p)) ||
-            (playedVideos && playedVideos.has(normP));
+        const isWatched = hasPlayedVideo(p);
 
         li.classList.toggle('is-current-video', Boolean(isCurrent));
         li.classList.toggle('is-watched', Boolean(isWatched));
@@ -114,27 +74,28 @@ function updateDirectoryActiveStates() {
 }
 
 if (typeof window !== 'undefined') {
-    window.addEventListener('video-played', () => {
+    window.addEventListener(STORE_EVENTS.VIDEO_PLAYED, () => {
         updateDirectoryActiveStates();
     });
 }
 
 // ── Rendering ──────────────────────────────────────────────────────────
 
-function toggleFolder(id) {
-    const element = document.getElementById(id);
-    if (!element) return;
+function toggleFolder(ul, folderPath) {
+    if (!ul) return;
 
-    const parentUl = element.parentElement.parentElement;
-    for (const ul of parentUl.querySelectorAll(':scope > li > ul')) {
-        if (ul.id !== id) ul.classList.add('hidden');
+    const parentUl = ul.parentElement?.parentElement;
+    if (parentUl) {
+        for (const siblingUl of parentUl.querySelectorAll(':scope > li > ul')) {
+            if (siblingUl !== ul) siblingUl.classList.add('hidden');
+        }
     }
 
-    const wasHidden = element.classList.contains('hidden');
-    element.classList.toggle('hidden');
+    const wasHidden = ul.classList.contains('hidden');
+    ul.classList.toggle('hidden');
 
     if (wasHidden) {
-        showFolderStartOverlay(id);
+        requestFolderStart(folderPath);
     }
 }
 
@@ -148,41 +109,15 @@ function buildIntensityBadge(stats, userStats) {
             ? stats
             : [{ peak: NaN, avg: NaN, volatility: NaN, duration: 0 }];
 
-    const parts = [];
-
-    for (const e of statEntries) {
-        const peakText = isFinite(e.peak) ? String(e.peak) : '—';
-        const avgText = isFinite(e.avg) ? String(e.avg) : '—';
-        const volText = isFinite(e.volatility)
-            ? Number(e.volatility).toFixed(1)
-            : '—';
-        const durText = e.duration ? formatDuration(e.duration) : '—';
-
-        const peakColor = isFinite(e.peak)
-            ? intensityToColor(e.peak)
-            : 'rgba(255,255,255,0.75)';
-        const avgColor = isFinite(e.avg)
-            ? intensityToColor(e.avg)
-            : 'rgba(255,255,255,0.5)';
-        const volColor = isFinite(e.volatility)
-            ? volatilityToColor(e.volatility)
-            : 'rgba(255,255,255,0.5)';
-
-        parts.push(
-            `<span>` +
-                `<span style="color:${peakColor}">🔺${peakText}</span> ` +
-                `<span style="color:${avgColor}">🌡️${avgText}</span> ` +
-                `<span style="color:${volColor}">⚡️${volText}</span> ` +
-                `<span style="color:rgba(255,255,255,0.75)">⏱️${durText}</span> ` +
-                `<span style="color:#ff4081" title="${likes} likes">❤️${likes}</span> ` +
-                `<span style="color:#aaa" title="${views} views">👁️${views}</span>` +
-                `</span>`
-        );
-    }
-
     const badge = document.createElement('span');
     badge.className = 'file-intensity';
-    badge.innerHTML = parts.join('');
+
+    for (const e of statEntries) {
+        const entrySpan = document.createElement('span');
+        entrySpan.appendChild(createStatBadgesFragment(e, { likes, views }));
+        badge.appendChild(entrySpan);
+    }
+
     return badge;
 }
 
@@ -190,18 +125,18 @@ function renderTree(node, parent, openFolders = new Set()) {
     const li = document.createElement('li');
 
     if (node.is_dir) {
+        const ul = document.createElement('ul');
+        ul.dataset.folderPath = node.path;
+        if (!openFolders.has(node.path)) {
+            ul.classList.add('hidden');
+        }
+
         const folder = document.createElement('span');
         folder.textContent = node.name;
         folder.className = 'folder';
         folder.setAttribute('data-id', node.path);
-        folder.onclick = () => toggleFolder(node.path);
+        folder.onclick = () => toggleFolder(ul, node.path);
         li.appendChild(folder);
-
-        const ul = document.createElement('ul');
-        ul.id = node.path;
-        if (!openFolders.has(node.path)) {
-            ul.className = 'hidden';
-        }
 
         (node.children || []).forEach((child) =>
             renderTree(child, ul, openFolders)
@@ -210,15 +145,12 @@ function renderTree(node, parent, openFolders = new Set()) {
     } else {
         li.setAttribute('data-path', node.path);
 
-        const currentVideoPath = getCurrentVideoRelativePath();
-        const playedVideos = getPlayedVideos();
+        const currentVideoPath = getCurrentVideoPath();
         const normPath = normalizePath(node.path);
 
         const isCurrent =
             currentVideoPath && normPath === normalizePath(currentVideoPath);
-        const isWatched =
-            (playedVideos && playedVideos.has(node.path)) ||
-            (playedVideos && playedVideos.has(normPath));
+        const isWatched = hasPlayedVideo(node.path);
 
         if (isCurrent) {
             li.classList.add('is-current-video');
@@ -252,12 +184,12 @@ function renderTree(node, parent, openFolders = new Set()) {
         link.href = '#';
         link.onclick = (e) => {
             e.preventDefault();
-            playVideo(
-                toVideoUrl(node.path),
-                toFunscriptUrl(node.path),
-                node.path,
-                false
-            );
+            requestPlayVideo({
+                videoUrl: toVideoUrl(node.path),
+                funscriptUrl: toFunscriptUrl(node.path),
+                relativePath: node.path,
+                autoplay: false
+            });
         };
         row.appendChild(link);
         li.appendChild(row);
@@ -271,9 +203,7 @@ function sortTreeNodes(node, sortBy = 'peak') {
 
     const getMetric = (fileNode, key) => {
         if (!fileNode.stats || fileNode.stats.length === 0) return Infinity;
-        const vals = fileNode.stats
-            .map((s) => s[key])
-            .filter((v) => typeof v === 'number' && isFinite(v));
+        const vals = fileNode.stats.map((s) => s[key]).filter(Number.isFinite);
         return vals.length > 0 ? Math.min(...vals) : Infinity;
     };
 
@@ -348,23 +278,22 @@ export function initDirectoryTree(treeData, containerElement, sortBy = 'peak') {
 
     const openFolders = new Set(
         Array.from(containerElement.querySelectorAll('ul:not(.hidden)'))
-            .map((el) => el.id)
+            .map((el) => el.dataset.folderPath)
             .filter(Boolean)
     );
 
-    const currentPath = getCurrentVideoRelativePath();
+    const currentPath = getCurrentVideoPath();
     if (currentPath) {
         ensureParentFoldersOpen(currentPath, openFolders);
     }
 
-    const treeCopy = JSON.parse(JSON.stringify(treeData));
-    sortTreeNodes(treeCopy, sortBy);
+    sortTreeNodes(treeData, sortBy);
 
-    containerElement.innerHTML = '';
+    containerElement.replaceChildren();
     const rootUl = document.createElement('ul');
     rootUl.id = 'directory-tree-root';
 
-    (treeCopy.children || []).forEach((child) =>
+    (treeData.children || []).forEach((child) =>
         renderTree(child, rootUl, openFolders)
     );
     containerElement.appendChild(rootUl);
@@ -377,7 +306,7 @@ export async function refreshDirectoryTreeStats() {
         const resp = await fetch('/api/video-stats');
         if (resp.ok) {
             const statsMap = await resp.json();
-            updateTreeUserStats(statsMap);
+            updateAllUserStats(statsMap);
         }
     } catch (err) {
         console.error('Failed to refresh video stats for directory tree:', err);

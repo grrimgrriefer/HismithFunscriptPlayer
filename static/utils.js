@@ -68,6 +68,27 @@ export function formatDuration(sec) {
     return `${m}:${paddedS}`;
 }
 
+export function stripFileExtension(filename) {
+    return filename ? String(filename).replace(/\.[^/.]+$/, '') : '';
+}
+
+export function formatVideoTitle(
+    videoPath,
+    preferredName = null,
+    fallback = 'Video'
+) {
+    let rawName = preferredName;
+    if (!rawName && videoPath) {
+        const part = String(videoPath).split('/').pop() || String(videoPath);
+        try {
+            rawName = decodeURIComponent(part);
+        } catch {
+            rawName = part;
+        }
+    }
+    return stripFileExtension(rawName) || fallback;
+}
+
 export function toFunscriptPath(videoPath) {
     return videoPath.replace(/\.[^/.]+$/, '.funscript');
 }
@@ -92,8 +113,8 @@ export function updateSbsPlayingState() {
 }
 
 export async function lockLandscape() {
-    if (!window.screen || !window.screen.orientation) return;
-    if (window.innerWidth > 768) return;
+    if (!window.screen?.orientation?.lock) return;
+    if (!isMobileScreen()) return;
 
     try {
         await window.screen.orientation.lock('landscape');
@@ -103,32 +124,20 @@ export async function lockLandscape() {
 }
 
 export async function lockPortrait() {
-    if (!window.screen || !window.screen.orientation) return;
-    if (window.innerWidth > 768) return;
+    if (!window.screen?.orientation) return;
+    if (!isMobileScreen()) return;
 
     try {
-        await window.screen.orientation.lock('portrait');
-        window.screen.orientation.unlock();
+        if (window.screen.orientation.lock) {
+            await window.screen.orientation.lock('portrait');
+        }
     } catch (err) {
         console.warn('Failed to lock screen orientation to portrait:', err);
+    } finally {
+        try {
+            window.screen.orientation.unlock?.();
+        } catch (_) {}
     }
-}
-
-export function toVideoUrl(videoPath) {
-    return `/site/video/${videoPath}`;
-}
-
-export function toFunscriptUrl(videoPath) {
-    return `/site/funscripts/${toFunscriptPath(videoPath)}`;
-}
-
-export function getCurrentVideoPath(selector = '#video-player video') {
-    const videoEl = document.querySelector(selector);
-    if (!videoEl?.src) return null;
-
-    const url = new URL(videoEl.src, window.location.origin);
-    const match = url.pathname.match(/\/site\/video\/(.+)/);
-    return match ? match[1] : url.pathname;
 }
 
 export function getCurrentFunscriptUrl(selector = '#video-player video') {
@@ -138,19 +147,59 @@ export function getCurrentFunscriptUrl(selector = '#video-player video') {
 
 export function addPressListener(element, callback) {
     if (!element) return;
-    let handledByPointer = false;
 
     element.addEventListener('pointerdown', (e) => {
         if (e.button !== undefined && e.button !== 0) return;
-        handledByPointer = true;
         callback(e);
     });
 
     element.addEventListener('click', (e) => {
-        if (handledByPointer) {
-            handledByPointer = false;
-            return;
+        if (e.detail === 0) {
+            callback(e);
         }
-        callback(e);
     });
+}
+
+export function encodePathSegments(path) {
+    return path
+        .split('/')
+        .map((segment) => encodeURIComponent(segment))
+        .join('/');
+}
+
+export function toVideoUrl(videoPath) {
+    return `/site/video/${encodePathSegments(videoPath)}`;
+}
+
+export function toFunscriptUrl(videoPath) {
+    return `/site/funscripts/${encodePathSegments(toFunscriptPath(videoPath))}`;
+}
+
+export function toThumbnailUrl(videoPath) {
+    return `/site/thumbnails/${encodePathSegments(videoPath)}.jpg`;
+}
+
+export function getCurrentVideoPath(selector = '#video-player video') {
+    const videoEl = document.querySelector(selector);
+    if (!videoEl?.src) return null;
+
+    const url = new URL(videoEl.src, window.location.origin);
+    const match = url.pathname.match(/\/site\/video\/(.+)/);
+    const rawPath = match ? match[1] : url.pathname;
+    try {
+        return rawPath
+            .split('/')
+            .map((segment) => decodeURIComponent(segment))
+            .join('/');
+    } catch {
+        return rawPath;
+    }
+}
+
+function isMobileScreen() {
+    const shortEdge = Math.min(
+        window.screen?.width || window.innerWidth,
+        window.screen?.height || window.innerHeight
+    );
+    return shortEdge <= 768;
 }

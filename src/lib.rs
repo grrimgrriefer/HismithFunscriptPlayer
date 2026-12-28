@@ -17,9 +17,12 @@
 //! - `routes`: HTTP routing configuration
 //! - `handlers`: Request handlers for videos and funscripts
 //! - `directory_browser`: File system navigation
+//! - `funscript_repository`: Centralized funscript path resolution, variant matching, and caching
 //! - `client_socket`: WebSocket handler for device communication
 //! - `funscript`: Mathematical funscript parsing, curve processing, and volatility calculations
 //! - `device`: Hardware device manager and control loop
+
+use std::sync::RwLock;
 
 pub mod routes;
 pub mod handlers {
@@ -38,6 +41,7 @@ pub mod config;
 pub use config::AppConfig;
 
 pub mod directory_browser;
+pub mod funscript_repository;
 pub mod funscripts_cache;
 pub mod client_socket;
 pub mod utils;
@@ -51,4 +55,38 @@ pub mod funscript {
     pub mod generation;
     pub mod structs;
     pub mod volatility;
+}
+
+/// Shared application state managed by Actix (`web::Data<AppState>`).
+pub struct AppState {
+    active_calibration_points: RwLock<Vec<(f64, f64)>>, // [(bpm, intensity)]
+}
+
+impl AppState {
+    pub fn new() -> Self {
+        Self {
+            active_calibration_points: RwLock::new(vec![(0.0, 0.0)]),
+        }
+    }
+
+    pub fn set_active_calibration_points(&self, points: Vec<(f64, f64)>) {
+        let mut guard = self
+            .active_calibration_points
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = points;
+    }
+
+    pub fn get_active_calibration_points(&self) -> Vec<(f64, f64)> {
+        self.active_calibration_points
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        Self::new()
+    }
 }

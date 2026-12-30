@@ -1,7 +1,10 @@
 // static/directory_tree.js
 
 import { toVideoUrl, toFunscriptUrl } from './utils.js';
-import { createStatBadgesFragment } from './utils_ui.js';
+import {
+    createStatBadgesFragment,
+    createVideoTagsElement
+} from './utils_ui.js';
 import {
     STORE_EVENTS,
     normalizePath,
@@ -15,9 +18,28 @@ import {
 
 // ── Local Tree UI State ────────────────────────────────────────────────
 
+const DEFAULT_TAG_FILTERS = {
+    female: true,
+    male: true,
+    trans: true,
+    female_male: true,
+    male_trans: true,
+    female_trans: true
+};
+
+const TAG_KEYS = [
+    'female',
+    'male',
+    'trans',
+    'female_male',
+    'male_trans',
+    'female_trans'
+];
+
 let currentRootData = null;
 let currentContainer = null;
 let currentSortKey = 'peak';
+let currentTagFilters = { ...DEFAULT_TAG_FILTERS };
 
 function ensureParentFoldersOpen(path, openFolders) {
     if (!path) return;
@@ -28,6 +50,35 @@ function ensureParentFoldersOpen(path, openFolders) {
         acc = acc ? `${acc}/${parts[i]}` : parts[i];
         openFolders.add(acc);
     }
+}
+
+function matchesTagFilters(userStats, tagFilters = DEFAULT_TAG_FILTERS) {
+    const f = { ...DEFAULT_TAG_FILTERS, ...tagFilters };
+    if (TAG_KEYS.every((k) => Boolean(f[k]))) return true;
+
+    const tags = userStats?.tags;
+    const hasAnyTag = TAG_KEYS.some((k) => Boolean(tags?.[k]));
+
+    // Untagged videos are shown only when all filters are enabled.
+    // Change to `return true;` if you want untagged videos to stay visible while filtering.
+    if (!hasAnyTag) return false;
+
+    // Hide the video if ANY tag present on the video is turned off in the filter
+    for (const key of TAG_KEYS) {
+        if (tags[key] && !f[key]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+function hasVisibleNode(node, tagFilters) {
+    if (!node.is_dir) {
+        return matchesTagFilters(node.user_stats, tagFilters);
+    }
+    return (node.children || []).some((child) =>
+        hasVisibleNode(child, tagFilters)
+    );
 }
 
 // ── Active Video DOM Synchronization ───────────────────────────────────
@@ -121,7 +172,14 @@ function buildIntensityBadge(stats, userStats) {
     return badge;
 }
 
-function renderTree(node, parent, openFolders = new Set()) {
+function renderTree(
+    node,
+    parent,
+    openFolders = new Set(),
+    tagFilters = DEFAULT_TAG_FILTERS
+) {
+    if (!hasVisibleNode(node, tagFilters)) return;
+
     const li = document.createElement('li');
 
     if (node.is_dir) {
@@ -139,7 +197,7 @@ function renderTree(node, parent, openFolders = new Set()) {
         li.appendChild(folder);
 
         (node.children || []).forEach((child) =>
-            renderTree(child, ul, openFolders)
+            renderTree(child, ul, openFolders, tagFilters)
         );
         li.appendChild(ul);
     } else {
@@ -164,6 +222,11 @@ function renderTree(node, parent, openFolders = new Set()) {
 
         const badge = buildIntensityBadge(node.stats, node.user_stats);
         if (badge) row.appendChild(badge);
+
+        const tagsEl = createVideoTagsElement(node.user_stats?.tags, {
+            className: 'file-tags'
+        });
+        if (tagsEl) row.appendChild(tagsEl);
 
         if (isCurrent) {
             const icon = document.createElement('span');
@@ -264,7 +327,12 @@ function sortTreeNodes(node, sortBy = 'peak') {
 
 // ── Public API ─────────────────────────────────────────────────────────
 
-export function initDirectoryTree(treeData, containerElement, sortBy = 'peak') {
+export function initDirectoryTree(
+    treeData,
+    containerElement,
+    sortBy = 'peak',
+    tagFilters = currentTagFilters
+) {
     if (!treeData || !containerElement) {
         console.error('Directory tree data or container element is missing.');
         return;
@@ -273,6 +341,7 @@ export function initDirectoryTree(treeData, containerElement, sortBy = 'peak') {
     currentRootData = treeData;
     currentContainer = containerElement;
     currentSortKey = sortBy;
+    currentTagFilters = { ...DEFAULT_TAG_FILTERS, ...tagFilters };
 
     indexTree(treeData);
 
@@ -294,9 +363,17 @@ export function initDirectoryTree(treeData, containerElement, sortBy = 'peak') {
     rootUl.id = 'directory-tree-root';
 
     (treeData.children || []).forEach((child) =>
-        renderTree(child, rootUl, openFolders)
+        renderTree(child, rootUl, openFolders, currentTagFilters)
     );
-    containerElement.appendChild(rootUl);
+
+    if (rootUl.children.length === 0) {
+        const empty = document.createElement('p');
+        empty.className = 'directory-empty';
+        empty.textContent = 'No videos match the active filters.';
+        containerElement.appendChild(empty);
+    } else {
+        containerElement.appendChild(rootUl);
+    }
 }
 
 export async function refreshDirectoryTreeStats() {
@@ -318,7 +395,12 @@ export async function refreshDirectoryTreeStats() {
     const prevScrollTop = dirContainer ? dirContainer.scrollTop : 0;
 
     if (container) {
-        initDirectoryTree(currentRootData, container, currentSortKey);
+        initDirectoryTree(
+            currentRootData,
+            container,
+            currentSortKey,
+            currentTagFilters
+        );
     }
 
     if (dirContainer) {

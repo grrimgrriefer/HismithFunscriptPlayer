@@ -1,7 +1,10 @@
 // static/recommendation_overlay.js
 
 import { toThumbnailUrl } from './utils.js';
-import { createStatBadgesFragment } from './utils_ui.js';
+import {
+    createStatBadgesFragment,
+    createVideoTagsElement
+} from './utils_ui.js';
 import { getUserStats, setSettingsButtonVisible } from './player_store.js';
 
 const state = {
@@ -41,6 +44,9 @@ function resetOverlayCards(
 
         const labelEl = btn.querySelector('.next-label');
         if (labelEl) labelEl.textContent = labels[idx];
+
+        const infoEl = btn.querySelector('.next-info');
+        infoEl?.querySelector('.next-tags')?.remove();
 
         const thumbImg = btn.querySelector('.next-thumb');
         if (thumbImg) {
@@ -92,7 +98,9 @@ function updateOverlayButtons(candidates, labels, statMode, onSelectVideo) {
         if (!btn) return;
 
         const thumbImg = btn.querySelector('.next-thumb');
+        const infoEl = btn.querySelector('.next-info');
         const statsEl = btn.querySelector('.next-stats');
+        infoEl?.querySelector('.next-tags')?.remove();
 
         if (!candidate) {
             btn.disabled = true;
@@ -111,6 +119,12 @@ function updateOverlayButtons(candidates, labels, statMode, onSelectVideo) {
         const userStats = getUserStats(candidate.path);
         const views = userStats?.views ?? candidate.views ?? 0;
         const likes = userStats?.likes ?? candidate.likes ?? 0;
+        const tags = userStats?.tags ?? candidate.tags ?? null;
+
+        const tagsEl = createVideoTagsElement(tags, { className: 'next-tags' });
+        if (tagsEl && infoEl) {
+            infoEl.insertBefore(tagsEl, statsEl);
+        }
 
         statsEl.replaceChildren(
             createStatBadgesFragment(candidate, {

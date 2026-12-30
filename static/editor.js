@@ -42,6 +42,15 @@ const state = {
     undoStack: [],
     isDirty: false,
     videoPath: '',
+    videoTags: {
+        female: false,
+        male: false,
+        trans: false,
+        female_male: false,
+        male_trans: false,
+        female_trans: false
+    },
+    tagsSaving: false,
     raf: null,
     dragging: false,
     selecting: false,
@@ -152,6 +161,72 @@ function syncVariantQueryParam(variant) {
 
 function hslWithAlpha(hsl, alpha) {
     return hsl.replace('hsl', 'hsla').replace(')', `, ${alpha})`);
+}
+
+// ── Video Tags ─────────────────────────────────────────────────────────
+
+function renderTagToggles() {
+    const buttons = document.querySelectorAll(
+        '#video-tags-controls .tag-toggle-btn'
+    );
+    buttons.forEach((btn) => {
+        const active = Boolean(state.videoTags[btn.dataset.tag]);
+        btn.classList.toggle('active', active);
+        btn.setAttribute('aria-pressed', String(active));
+    });
+}
+
+function normalizeTagsPayload(data) {
+    return {
+        female: Boolean(data?.female),
+        male: Boolean(data?.male),
+        trans: Boolean(data?.trans),
+        female_male: Boolean(data?.female_male),
+        male_trans: Boolean(data?.male_trans),
+        female_trans: Boolean(data?.female_trans)
+    };
+}
+
+async function loadVideoTags() {
+    const data = await fetchJson(
+        `/api/video-stats/tags?video=${encodeURIComponent(state.videoPath)}`
+    );
+    state.videoTags = normalizeTagsPayload(data);
+    renderTagToggles();
+}
+
+async function toggleVideoTag(tagKey) {
+    if (state.tagsSaving || !(tagKey in state.videoTags)) return;
+
+    const prev = { ...state.videoTags };
+    state.videoTags[tagKey] = !state.videoTags[tagKey];
+    state.tagsSaving = true;
+    renderTagToggles();
+
+    try {
+        const res = await fetch('/api/video-stats/tags', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                video_path: state.videoPath,
+                ...state.videoTags
+            })
+        });
+        if (!res.ok) throw new Error(await res.text());
+        const updated = await res.json();
+        state.videoTags = normalizeTagsPayload(updated?.tags);
+        renderTagToggles();
+    } catch (err) {
+        console.error('Failed to save video tags:', err);
+        state.videoTags = prev;
+        renderTagToggles();
+        showTemporaryOverlayMessage(
+            'Failed to save video tags (server storage may be read-only).',
+            2500
+        );
+    } finally {
+        state.tagsSaving = false;
+    }
 }
 
 // ── Undo History ───────────────────────────────────────────────────────
@@ -1295,6 +1370,15 @@ function bind() {
     deleteBtn.addEventListener('click', handleDeleteSelected);
     saveBtn.addEventListener('click', handleSave);
 
+    document
+        .querySelectorAll('#video-tags-controls .tag-toggle-btn')
+        .forEach((btn) => {
+            btn.addEventListener('click', () => {
+                btn.blur();
+                toggleVideoTag(btn.dataset.tag);
+            });
+        });
+
     document.addEventListener('keydown', (e) => {
         if (isTypingTarget(e.target)) return;
 
@@ -1356,7 +1440,7 @@ async function init() {
     }
 
     video.src = toVideoUrl(state.videoPath);
-    await loadFunscript();
+    await Promise.all([loadFunscript(), loadVideoTags()]);
     bind();
     resizeCanvas();
     draw();

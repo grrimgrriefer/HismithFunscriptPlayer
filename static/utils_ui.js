@@ -9,6 +9,38 @@ import {
     relativeIntensityToColor
 } from './utils.js';
 
+export const VIDEO_TAG_DEFS = [
+    { key: 'female', symbol: '♀️', label: 'Female (solo)' },
+    { key: 'male', symbol: '♂️', label: 'Male (solo)' },
+    { key: 'trans', symbol: '⚧️', label: 'Trans (solo)' },
+    { key: 'female_male', symbol: '♂️♀️', label: 'Male & Female' },
+    { key: 'male_trans', symbol: '♂️⚧️', label: 'Male & Trans' },
+    { key: 'female_trans', symbol: '♀️⚧️', label: 'Female & Trans' }
+];
+
+export function createVideoTagsElement(
+    tags,
+    { className = 'video-tags' } = {}
+) {
+    if (!tags) return null;
+
+    const active = VIDEO_TAG_DEFS.filter((t) => Boolean(tags[t.key]));
+    if (active.length === 0) return null;
+
+    const container = document.createElement('span');
+    container.className = className;
+
+    for (const def of active) {
+        const span = document.createElement('span');
+        span.className = `video-tag video-tag-${def.key}`;
+        span.textContent = def.symbol;
+        span.title = def.label;
+        container.appendChild(span);
+    }
+
+    return container;
+}
+
 export function createColoredSpan(text, color, title = null) {
     const span = document.createElement('span');
     if (color) span.style.color = color;

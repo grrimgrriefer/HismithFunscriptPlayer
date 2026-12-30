@@ -7,7 +7,7 @@
 
 use crate::funscript::structs::FunscriptStats;
 use crate::funscript_repository::FunscriptRepository;
-use crate::handlers::video_stats::StatsQueue;
+use crate::handlers::video_stats::{StatsQueue, VideoTags};
 use actix_web::{HttpResponse, Responder, web};
 use rand::seq::IndexedRandom;
 use serde::{Deserialize, Serialize};
@@ -36,6 +36,8 @@ pub struct RecommendedVideo {
     pub views: u32,
     #[serde(default)]
     pub likes: u32,
+    #[serde(default, skip_serializing_if = "VideoTags::is_empty")]
+    pub tags: VideoTags,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delta_peak: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -99,10 +101,10 @@ pub async fn get_next_recommendations(
             current_video_avg = Some(stats.avg);
             current_video_volatility = Some(stats.volatility);
         }
-        let (views, likes) = user_stats
+        let (views, likes, tags) = user_stats
             .get(&v.path)
-            .map(|s| (s.views, s.likes))
-            .unwrap_or((0, 0));
+            .map(|s| (s.views, s.likes, s.tags))
+            .unwrap_or((0, 0, VideoTags::default()));
 
         videos_with_stats.push(RecommendedVideo {
             path: v.path,
@@ -110,6 +112,7 @@ pub async fn get_next_recommendations(
             stats,
             views,
             likes,
+            tags,
             delta_peak: None,
             delta_avg: None,
             delta_volatility: None,
@@ -204,10 +207,10 @@ pub async fn get_folder_start_recommendations(
 
     let mut videos_with_stats = Vec::with_capacity(dir_videos.len());
     for (v, stats) in dir_videos {
-        let (views, likes) = user_stats
+        let (views, likes, tags) = user_stats
             .get(&v.path)
-            .map(|s| (s.views, s.likes))
-            .unwrap_or((0, 0));
+            .map(|s| (s.views, s.likes, s.tags))
+            .unwrap_or((0, 0, VideoTags::default()));
 
         videos_with_stats.push(RecommendedVideo {
             path: v.path,
@@ -215,6 +218,7 @@ pub async fn get_folder_start_recommendations(
             stats,
             views,
             likes,
+            tags,
             delta_peak: None,
             delta_avg: None,
             delta_volatility: None,

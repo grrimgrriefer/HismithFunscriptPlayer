@@ -2178,3 +2178,101 @@ button,
     color: red;
     padding: 10px;
 }
+
+/* Directory tag filter bar */
+.filter-container {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin: 6px 0 12px;
+}
+
+.filter-label-title {
+    font-size: 0.9rem;
+    color: #ccc;
+}
+
+.filter-buttons {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+
+.filter-btn {
+    padding: 4px 10px;
+    border-radius: 6px;
+    border: 1px solid #444;
+    background: #252525;
+    color: #888;
+    cursor: pointer;
+    font-size: 0.85rem;
+    opacity: 0.6;
+    transition:
+        border-color 0.15s,
+        background-color 0.15s,
+        opacity 0.15s,
+        color 0.15s;
+}
+
+.filter-btn.active {
+    border-color: #4caf50;
+    background: rgba(76, 175, 80, 0.16);
+    color: #fff;
+    opacity: 1;
+}
+
+.directory-empty {
+    color: #aaa;
+    font-style: italic;
+    margin: 12px 0;
+}
+
+/* Video tag symbols in directory list & Up Next cards */
+.file-tags,
+.next-tags {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    font-size: 0.85em;
+}
+
+.file-tags {
+    margin-right: 4px;
+}
+
+.next-tags {
+    margin: 2px 0 4px;
+}
+
+/* Editor video tag toggles */
+.editor-tags-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 10px;
+}
+
+.tag-toggle-btn {
+    border: 1px solid #444;
+    background: #252525;
+    color: #bbb;
+    opacity: 0.75;
+}
+
+.tag-toggle-btn.active {
+    border-color: #4caf50;
+    background: rgba(76, 175, 80, 0.22);
+    color: #fff;
+    opacity: 1;
+}
+
+.video-tag {
+    display: inline-flex;
+    align-items: center;
+    padding: 0 4px;
+    border-radius: 4px;
+    background: rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    line-height: 1.3;
+}

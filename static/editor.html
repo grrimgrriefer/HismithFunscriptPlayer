@@ -22,6 +22,15 @@
             <label class="control-label">Variant (optional)</label>
             <input id="variant-input" list="variant-list" type="text" placeholder="e.g. low, high" class="variant-input-field" />
             <datalist id="variant-list"></datalist>
+            <label class="control-label">Video Tags</label>
+            <div id="video-tags-controls" class="editor-tags-row">
+                <button type="button" class="btn tag-toggle-btn" data-tag="female" aria-pressed="false">♀️ Female</button>
+                <button type="button" class="btn tag-toggle-btn" data-tag="male" aria-pressed="false">♂️ Male</button>
+                <button type="button" class="btn tag-toggle-btn" data-tag="trans" aria-pressed="false">⚧️ Trans</button>
+                <button type="button" class="btn tag-toggle-btn" data-tag="female_male" aria-pressed="false">♂️♀️ M+F</button>
+                <button type="button" class="btn tag-toggle-btn" data-tag="male_trans" aria-pressed="false">♂️⚧️ M+T</button>
+                <button type="button" class="btn tag-toggle-btn" data-tag="female_trans" aria-pressed="false">♀️⚧️ F+T</button>
+            </div>
             <button id="tap-button" class="btn">Tap Thrust</button>
             <button id="undo-button" class="btn">Undo Last Tap</button>
             <button id="delete-button" class="btn">Delete Selected</button>

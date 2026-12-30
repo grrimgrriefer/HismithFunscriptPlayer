@@ -99,6 +99,32 @@ function renderCacheError(payload, treeContainer) {
     }
 }
 
+const loadTagFilters = () => {
+    const defaults = {
+        female: true,
+        male: true,
+        trans: true,
+        female_male: true,
+        male_trans: true,
+        female_trans: true
+    };
+    try {
+        const raw = localStorage.getItem('directoryTagFilters');
+        if (!raw) return defaults;
+        const parsed = JSON.parse(raw);
+        return {
+            female: parsed.female !== false,
+            male: parsed.male !== false,
+            trans: parsed.trans !== false,
+            female_male: parsed.female_male !== false,
+            male_trans: parsed.male_trans !== false,
+            female_trans: parsed.female_trans !== false
+        };
+    } catch {
+        return defaults;
+    }
+};
+
 async function main() {
     initializeUI();
     initWebSocket();
@@ -114,8 +140,12 @@ async function main() {
 
     const treeContainer = document.getElementById('directory-tree');
     const sortButtons = document.querySelectorAll('#sort-buttons .sort-btn');
+    const filterButtons = document.querySelectorAll(
+        '#tag-filter-buttons .filter-btn'
+    );
 
     let currentSort = localStorage.getItem('directorySortBy') || 'peak';
+    const currentTagFilters = loadTagFilters();
 
     const updateActiveSortButton = (sortBy) => {
         sortButtons.forEach((btn) => {
@@ -123,7 +153,16 @@ async function main() {
         });
     };
 
+    const updateFilterButtons = () => {
+        filterButtons.forEach((btn) => {
+            const active = Boolean(currentTagFilters[btn.dataset.tag]);
+            btn.classList.toggle('active', active);
+            btn.setAttribute('aria-pressed', String(active));
+        });
+    };
+
     updateActiveSortButton(currentSort);
+    updateFilterButtons();
 
     try {
         const response = await fetch('/api/directory-tree');
@@ -134,7 +173,12 @@ async function main() {
 
         renderCacheError(payload, treeContainer);
 
-        initDirectoryTree(currentTreeData, treeContainer, currentSort);
+        initDirectoryTree(
+            currentTreeData,
+            treeContainer,
+            currentSort,
+            currentTagFilters
+        );
 
         sortButtons.forEach((btn) => {
             btn.onclick = () => {
@@ -147,7 +191,29 @@ async function main() {
                     initDirectoryTree(
                         currentTreeData,
                         treeContainer,
-                        currentSort
+                        currentSort,
+                        currentTagFilters
+                    );
+                }
+            };
+        });
+
+        filterButtons.forEach((btn) => {
+            btn.onclick = () => {
+                const tag = btn.dataset.tag;
+                if (!(tag in currentTagFilters)) return;
+                currentTagFilters[tag] = !currentTagFilters[tag];
+                localStorage.setItem(
+                    'directoryTagFilters',
+                    JSON.stringify(currentTagFilters)
+                );
+                updateFilterButtons();
+                if (currentTreeData) {
+                    initDirectoryTree(
+                        currentTreeData,
+                        treeContainer,
+                        currentSort,
+                        currentTagFilters
                     );
                 }
             };

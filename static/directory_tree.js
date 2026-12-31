@@ -18,16 +18,9 @@ import {
 
 // ── Local Tree UI State ────────────────────────────────────────────────
 
-const DEFAULT_TAG_FILTERS = {
-    female: true,
-    male: true,
-    trans: true,
-    female_male: true,
-    male_trans: true,
-    female_trans: true
-};
+export const TAG_STATES = ['neutral', 'include', 'exclude'];
 
-const TAG_KEYS = [
+export const TAG_KEYS = [
     'female',
     'male',
     'trans',
@@ -35,6 +28,15 @@ const TAG_KEYS = [
     'male_trans',
     'female_trans'
 ];
+
+export const DEFAULT_TAG_FILTERS = {
+    female: 'neutral',
+    male: 'neutral',
+    trans: 'neutral',
+    female_male: 'neutral',
+    male_trans: 'neutral',
+    female_trans: 'neutral'
+};
 
 let currentRootData = null;
 let currentContainer = null;
@@ -53,23 +55,28 @@ function ensureParentFoldersOpen(path, openFolders) {
 }
 
 function matchesTagFilters(userStats, tagFilters = DEFAULT_TAG_FILTERS) {
-    const f = { ...DEFAULT_TAG_FILTERS, ...tagFilters };
-    if (TAG_KEYS.every((k) => Boolean(f[k]))) return true;
-
     const tags = userStats?.tags;
-    const hasAnyTag = TAG_KEYS.some((k) => Boolean(tags?.[k]));
 
-    // Untagged videos are shown only when all filters are enabled.
-    // Change to `return true;` if you want untagged videos to stay visible while filtering.
-    if (!hasAnyTag) return false;
+    let hasIncludeFilter = false;
+    let matchedInclude = false;
 
-    // Hide the video if ANY tag present on the video is turned off in the filter
     for (const key of TAG_KEYS) {
-        if (tags[key] && !f[key]) {
+        const filterState = normalizeTagState(tagFilters?.[key]);
+        const videoHasTag = Boolean(tags?.[key]);
+
+        // Red (exclude) always wins over green (include)
+        if (filterState === 'exclude' && videoHasTag) {
             return false;
         }
+        if (filterState === 'include') {
+            hasIncludeFilter = true;
+            if (videoHasTag) {
+                matchedInclude = true;
+            }
+        }
     }
-    return true;
+
+    return !hasIncludeFilter || matchedInclude;
 }
 
 function hasVisibleNode(node, tagFilters) {
@@ -79,6 +86,24 @@ function hasVisibleNode(node, tagFilters) {
     return (node.children || []).some((child) =>
         hasVisibleNode(child, tagFilters)
     );
+}
+
+export function normalizeTagState(value) {
+    return TAG_STATES.includes(value) ? value : 'neutral';
+}
+
+export function normalizeTagFilters(tagFilters) {
+    const normalized = { ...DEFAULT_TAG_FILTERS };
+    if (!tagFilters || typeof tagFilters !== 'object') return normalized;
+    for (const key of TAG_KEYS) {
+        normalized[key] = normalizeTagState(tagFilters[key]);
+    }
+    return normalized;
+}
+
+export function nextTagState(value) {
+    const idx = TAG_STATES.indexOf(normalizeTagState(value));
+    return TAG_STATES[(idx + 1) % TAG_STATES.length];
 }
 
 // ── Active Video DOM Synchronization ───────────────────────────────────
@@ -341,7 +366,7 @@ export function initDirectoryTree(
     currentRootData = treeData;
     currentContainer = containerElement;
     currentSortKey = sortBy;
-    currentTagFilters = { ...DEFAULT_TAG_FILTERS, ...tagFilters };
+    currentTagFilters = normalizeTagFilters(tagFilters);
 
     indexTree(treeData);
 

@@ -2185,12 +2185,12 @@ button,
     align-items: center;
     flex-wrap: wrap;
     gap: 8px;
-    margin: 6px 0 12px;
+    margin: 6px 12px 12px; /* matches .sort-container's 12px side padding (use 20px to align with the ul tree indent) */
 }
 
 .filter-label-title {
     font-size: 0.9rem;
-    color: #ccc;
+    color: var(--text-muted);
 }
 
 .filter-buttons {
@@ -2199,15 +2199,16 @@ button,
     gap: 6px;
 }
 
-.filter-btn {
+.filter-btn,
+.filter-btn.state-neutral {
     padding: 4px 10px;
-    border-radius: 6px;
+    border-radius: var(--radius-md);
     border: 1px solid #444;
-    background: #252525;
-    color: #888;
+    background: var(--bg-primary);
+    color: var(--text-primary);
     cursor: pointer;
     font-size: 0.85rem;
-    opacity: 0.6;
+    opacity: 0.9;
     transition:
         border-color 0.15s,
         background-color 0.15s,
@@ -2215,17 +2216,43 @@ button,
         color 0.15s;
 }
 
-.filter-btn.active {
-    border-color: #4caf50;
-    background: rgba(76, 175, 80, 0.16);
-    color: #fff;
+.filter-btn:hover,
+.filter-btn.state-neutral:hover {
+    background: var(--bg-hover);
+    border-color: var(--border-light);
+    color: var(--color-white);
     opacity: 1;
+}
+
+.filter-btn.state-include {
+    border-color: var(--accent-green);
+    background: rgba(76, 175, 80, 0.2);
+    color: var(--color-white);
+    opacity: 1;
+}
+
+.filter-btn.state-include:hover {
+    background: rgba(76, 175, 80, 0.34);
+    border-color: #66bb6a;
+}
+
+.filter-btn.state-exclude {
+    border-color: var(--accent-red);
+    background: rgba(244, 67, 54, 0.2);
+    color: #ffcdd2;
+    text-decoration: line-through;
+    opacity: 1;
+}
+
+.filter-btn.state-exclude:hover {
+    background: rgba(244, 67, 54, 0.34);
+    border-color: #ef5350;
 }
 
 .directory-empty {
     color: #aaa;
     font-style: italic;
-    margin: 12px 0;
+    margin: 12px 20px;
 }
 
 /* Video tag symbols in directory list & Up Next cards */

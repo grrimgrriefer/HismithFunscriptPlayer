@@ -2,7 +2,10 @@
 
 import {
     initDirectoryTree,
-    refreshDirectoryTreeStats
+    refreshDirectoryTreeStats,
+    DEFAULT_TAG_FILTERS,
+    normalizeTagFilters,
+    nextTagState
 } from './directory_tree.js';
 import { initWebSocket } from './socket.js';
 import {
@@ -99,29 +102,28 @@ function renderCacheError(payload, treeContainer) {
     }
 }
 
+const FILTER_STATE_META = {
+    neutral: {
+        ariaPressed: 'false',
+        hint: 'Neutral (click to include)'
+    },
+    include: {
+        ariaPressed: 'true',
+        hint: 'Include (click to exclude)'
+    },
+    exclude: {
+        ariaPressed: 'mixed',
+        hint: 'Exclude (click to reset)'
+    }
+};
+
 const loadTagFilters = () => {
-    const defaults = {
-        female: true,
-        male: true,
-        trans: true,
-        female_male: true,
-        male_trans: true,
-        female_trans: true
-    };
     try {
         const raw = localStorage.getItem('directoryTagFilters');
-        if (!raw) return defaults;
-        const parsed = JSON.parse(raw);
-        return {
-            female: parsed.female !== false,
-            male: parsed.male !== false,
-            trans: parsed.trans !== false,
-            female_male: parsed.female_male !== false,
-            male_trans: parsed.male_trans !== false,
-            female_trans: parsed.female_trans !== false
-        };
+        if (!raw) return { ...DEFAULT_TAG_FILTERS };
+        return normalizeTagFilters(JSON.parse(raw));
     } catch {
-        return defaults;
+        return { ...DEFAULT_TAG_FILTERS };
     }
 };
 
@@ -155,9 +157,21 @@ async function main() {
 
     const updateFilterButtons = () => {
         filterButtons.forEach((btn) => {
-            const active = Boolean(currentTagFilters[btn.dataset.tag]);
-            btn.classList.toggle('active', active);
-            btn.setAttribute('aria-pressed', String(active));
+            const state = currentTagFilters[btn.dataset.tag] || 'neutral';
+            const meta = FILTER_STATE_META[state] || FILTER_STATE_META.neutral;
+            const baseTitle = btn.dataset.baseTitle || btn.title;
+            btn.dataset.baseTitle = baseTitle;
+
+            btn.classList.remove(
+                'active',
+                'state-neutral',
+                'state-include',
+                'state-exclude'
+            );
+            btn.classList.add(`state-${state}`);
+            btn.dataset.state = state;
+            btn.setAttribute('aria-pressed', meta.ariaPressed);
+            btn.title = `${baseTitle} — ${meta.hint}`;
         });
     };
 
@@ -202,7 +216,7 @@ async function main() {
             btn.onclick = () => {
                 const tag = btn.dataset.tag;
                 if (!(tag in currentTagFilters)) return;
-                currentTagFilters[tag] = !currentTagFilters[tag];
+                currentTagFilters[tag] = nextTagState(currentTagFilters[tag]);
                 localStorage.setItem(
                     'directoryTagFilters',
                     JSON.stringify(currentTagFilters)
@@ -218,6 +232,7 @@ async function main() {
                 }
             };
         });
+        
     } catch (error) {
         console.error(error);
         treeContainer.innerHTML =
